@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Smart Image Crawler — 实时控制台</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: #f5f6fa; color: #2f3542; padding: 20px;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: #747d8c; font-size: 12px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card {
+    background: #fff; border-radius: 8px; padding: 16px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 16px;
+  }
+  .card h2 { font-size: 14px; margin-bottom: 10px; color: #57606f; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: 12px; margin-right: 6px;
+  }
+  .badge.run { background: #e8f7ee; color: #2ed573; }
+  .badge.pause { background: #fff4e0; color: #ff9f1a; }
+  .badge.stop { background: #ffe8e8; color: #ff4757; }
+  .kv { font-size: 13px; line-height: 1.9; }
+  .kv b { color: #57606f; }
+  pre.progress {
+    font-size: 12px; background: #f1f2f6; padding: 10px;
+    border-radius: 6px; white-space: pre-wrap; max-height: 220px;
+    overflow: auto;
+  }
+  #criteria { font-size: 12px; color: #57606f; max-height: 120px; overflow: auto; white-space: pre-wrap; }
+  textarea {
+    width: 100%; height: 64px; padding: 8px; border: 1px solid #dfe4ea;
+    border-radius: 6px; font-size: 13px; resize: vertical;
+  }
+  button {
+    margin-top: 8px; padding: 8px 18px; border: none; border-radius: 6px;
+    background: #3742fa; color: #fff; font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #2f3ac2; }
+  .hint { font-size: 12px; color: #a4b0be; margin-top: 6px; }
+  .msg-list { list-style: none; font-size: 13px; }
+  .msg-list li { padding: 6px 0; border-bottom: 1px dashed #eee; }
+  .msg-list .time { color: #a4b0be; font-size: 11px; margin-right: 6px; }
+  .msg-list .status-pending { color: #ff9f1a; }
+  .msg-list .status-consumed { color: #2ed573; }
+  #reply { font-size: 12px; color: #2ed573; margin-top: 6px; min-height: 16px; }
+  .thumb-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 10px; max-height: 360px; overflow: auto;
+  }
+  .thumb {
+    border: 1px solid #eee; border-radius: 6px; overflow: hidden;
+    background: #fafafa; text-align: center;
+  }
+  .thumb img {
+    width: 100%; height: 90px; object-fit: cover; display: block;
+    background: #dfe4ea;
+  }
+  .thumb .name { font-size: 10px; color: #747d8c; padding: 2px 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .thumb button {
+    margin: 4px 0 6px; padding: 3px 8px; font-size: 11px;
+    background: #2ed573;
+  }
+  .thumb button:hover { background: #26b85f; }
+  .thumb button.del { background: #ff4757; }
+  .thumb button.del:hover { background: #d63a4a; }
+  .empty-tip { font-size: 12px; color: #a4b0be; padding: 12px 0; }
+  select {
+    width: 100%; padding: 7px 8px; border: 1px solid #dfe4ea;
+    border-radius: 6px; font-size: 13px; background: #fff;
+  }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-row button { margin-top: 8px; flex: 1; padding: 8px 6px; font-size: 12px; }
+  .btn-row button.warn { background: #ff9f1a; }
+  .btn-row button.warn:hover { background: #e08c12; }
+  .btn-row button.ok { background: #2ed573; }
+  .btn-row button.ok:hover { background: #26b85f; }
+  .review-banner {
+    background: #fff4e0; color: #b26a00; border: 1px solid #ffd9a0;
+    padding: 10px 14px; border-radius: 8px; font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .review-editor {
+    height: 320px; font-family: Consolas, "Microsoft YaHei", monospace;
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+  <h1>Smart Image Crawler — 实时控制台</h1>
+  <div class="sub">下载进行中可随时输入指令，需求/审核标准将在下一个检查点热更新（审核标准即时生效）；可指定只审核某个分类目录，或实时暂停/恢复某分类的下载；可将认可的图片标记为参考图锚定审核标准</div>
+
+  <div id="review-banner" class="review-banner" style="display:none">
+    ⏳ 需求理解报告待审核：在下方卡片中查看/编辑后提交，或在终端按回车采用文件内容
+  </div>
+  <div class="card" id="review-card" style="display:none">
+    <h2>需求理解审核 <span id="review-path" class="hint"></span></h2>
+    <div class="hint" style="margin:0 0 6px">
+      改写“零、人工需求理解”章节提交 → 按新需求重新解析；
+      编辑“一、LLM 理解结果”的 JSON 提交 → 直接采用
+    </div>
+    <textarea id="review-content" class="review-editor"
+      placeholder="报告加载中..."></textarea>
+    <div class="btn-row">
+      <button onclick="loadReport()">重新加载文件</button>
+      <button class="ok" onclick="submitReview('accept')">提交采用当前内容</button>
+      <button class="warn" onclick="submitReview('skip')">跳过（采用 LLM 原始结果）</button>
+    </div>
+    <div id="review-reply" class="hint"></div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>运行状态 <span id="status-badge"></span></h2>
+        <div class="kv" id="state-kv">加载中...</div>
+        <pre class="progress" id="state-progress"></pre>
+        <h2 style="margin-top:12px">当前审核标准</h2>
+        <div id="criteria">—</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>对话指令</h2>
+        <textarea id="chat-input"
+          placeholder="例如：给 近视眼镜人群 分类增加关键词 rainy day glasses；审核标准改为：镜片反光不得遮挡眼睛；全部审核；停止"></textarea>
+        <button onclick="sendChat()">发送</button>
+        <div id="reply"></div>
+        <div class="hint">支持：增删关键词/分类、修改审核标准、调整分类目标数量、全部审核（一次性审核所有图片，平时仅按 SAMPLE_RATIO 抽样）、只审核指定分类、暂停/恢复指定分类下载、暂停/恢复指定分类审核、暂停/恢复/停止</div>
+      </div>
+      <div class="card">
+        <h2>分类快捷操作</h2>
+        <select id="category-select"><option value="">(暂无分类)</option></select>
+        <div class="btn-row">
+          <button onclick="quickCmd('review')">只审核该分类</button>
+          <button class="warn" onclick="quickCmd('pause')">暂停该分类下载</button>
+          <button class="ok" onclick="quickCmd('resume')">恢复该分类下载</button>
+          <button class="warn" onclick="quickCmd('pause_review')">暂停审核该分类</button>
+          <button class="ok" onclick="quickCmd('resume_review')">恢复审核该分类</button>
+        </div>
+        <div class="hint">只审核：一次性检查该分类目录下所有已下载图片（完成后自动恢复抽样）；暂停/恢复下载：逐关键词实时生效，重启后仍保持；暂停审核：抽样与全量审核均跳过该分类（不影响下载），重启后仍保持</div>
+      </div>
+      <div class="card">
+        <h2>指令历史</h2>
+        <ul class="msg-list" id="history-list"><li>加载中...</li></ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>最近下载图片（点击标记为参考图）</h2>
+      <div class="thumb-grid" id="gallery-grid">
+        <div class="empty-tip">加载中...</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>参考图池 <span id="ref-count" style="color:#2ed573"></span></h2>
+      <div class="hint" style="margin:0 0 8px">参考图会作为正样本锚点随每次评估发送给视觉模型，"长得像参考图的算合格"</div>
+      <div class="thumb-grid" id="ref-grid">
+        <div class="empty-tip">暂无参考图</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+async function refreshState() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+    const kv = document.getElementById('state-kv');
+    const badge = document.getElementById('status-badge');
+    if (!s.ready) { kv.textContent = '爬虫尚未就绪'; return; }
+
+    badge.innerHTML = s.stop_requested
+      ? '<span class="badge stop">已请求停止</span>'
+      : (s.paused ? '<span class="badge pause">已暂停</span>'
+                  : '<span class="badge run">运行中</span>');
+
+    kv.innerHTML =
+      '<b>迭代:</b> ' + s.iteration +
+      ' &nbsp; <b>待处理指令:</b> ' + s.pending_instructions +
+      ' &nbsp; <b>参考图:</b> ' + (s.reference_count || 0) +
+      ' &nbsp; <b>审核模式:</b> ' + reviewModeText(s) +
+      '<br><b>已暂停下载分类:</b> ' +
+      ((s.paused_categories || []).join(', ') || '无') +
+      '<br><b>已暂停审核分类:</b> ' +
+      ((s.paused_review_categories || []).join(', ') || '无') +
+      '<br><b>访问记忆:</b> 图片库 ' +
+      ((s.access && s.access.images) ? s.access.images.total : 0) +
+      ' 次 / 参考图池 ' +
+      ((s.access && s.access.references) ? s.access.references.total : 0) +
+      ' 次' +
+      '<br><b>当前关键词(' + s.current_keywords.length + '):</b> ' +
+      (s.current_keywords.slice(0, 8).join(', ') || '—') +
+      (s.current_keywords.length > 8 ? ' ...' : '');
+
+    // 填充分类下拉框（保留当前选中项）
+    const sel = document.getElementById('category-select');
+    const prevSel = sel.value;
+    const cats = s.categories || [];
+    sel.innerHTML = cats.length
+      ? cats.map(function (c) {
+          let tag = '';
+          if ((s.paused_categories || []).indexOf(c) >= 0) {
+            tag += '（已暂停下载）';
+          }
+          if ((s.paused_review_categories || []).indexOf(c) >= 0) {
+            tag += '（已暂停审核）';
+          }
+          return '<option value="' + escapeHtml(c) + '">' +
+            escapeHtml(c) + tag + '</option>';
+        }).join('')
+      : '<option value="">(暂无分类)</option>';
+    if (prevSel && cats.indexOf(prevSel) >= 0) { sel.value = prevSel; }
+
+    document.getElementById('state-progress').textContent =
+      s.category_progress || '(暂无分类进度)';
+    document.getElementById('criteria').textContent =
+      s.criteria || s.default_criteria || '(未设置，使用默认评分标准)';
+  } catch (e) { /* server busy, retry next tick */ }
+}
+
+function reviewModeText(s) {
+  if (s.review_scope === 'all') {
+    return s.review_category
+      ? '待审分类: ' + s.review_category
+      : '全部审核';
+  }
+  return '抽样审核';
+}
+
+async function refreshHistory() {
+  try {
+    const res = await fetch('/api/history');
+    const data = await res.json();
+    const ul = document.getElementById('history-list');
+    if (!data.items || !data.items.length) {
+      ul.innerHTML = '<li>暂无指令</li>'; return;
+    }
+    ul.innerHTML = data.items.map(function (it) {
+      const t = (it.submitted_at || '').replace('T', ' ').slice(0, 19);
+      const st = it.status === 'pending'
+        ? '<span class="status-pending">[待处理]</span>'
+        : '<span class="status-consumed">[已生效]</span>';
+      return '<li><span class="time">' + t + '</span>' + st + ' ' +
+        escapeHtml(it.text) + '</li>';
+    }).join('');
+  } catch (e) { /* ignore */ }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+
+async function sendChat(presetText) {
+  const input = document.getElementById('chat-input');
+  const reply = document.getElementById('reply');
+  const message = (presetText !== undefined ? presetText : input.value).trim();
+  if (!message) return;
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: message})
+    });
+    const data = await res.json();
+    if (data.success) {
+      reply.textContent = '#' + data.id + ' ' + data.reply;
+      input.value = '';
+      refreshHistory();
+    } else {
+      reply.textContent = '发送失败: ' + (data.error || '未知错误');
+    }
+  } catch (e) {
+    reply.textContent = '发送失败: ' + e;
+  }
+}
+
+function quickCmd(kind) {
+  const cat = document.getElementById('category-select').value;
+  if (!cat) { alert('请先选择分类'); return; }
+  let msg;
+  if (kind === 'review') {
+    msg = '只审核分类 ' + cat + ' 的图片，一次性检查该分类目录下的所有图片';
+  } else if (kind === 'pause') {
+    msg = '分类 ' + cat + ' 暂时不用下载了，暂停该分类的下载';
+  } else if (kind === 'pause_review') {
+    msg = '暂停分类 ' + cat + ' 的审核，审核时跳过该分类的图片';
+  } else if (kind === 'resume_review') {
+    msg = '恢复分类 ' + cat + ' 的审核';
+  } else {
+    msg = '恢复分类 ' + cat + ' 的下载';
+  }
+  sendChat(msg);
+}
+
+async function refreshGallery() {
+  try {
+    const res = await fetch('/api/images?limit=30');
+    const data = await res.json();
+    const grid = document.getElementById('gallery-grid');
+    if (!data.items || !data.items.length) {
+      grid.innerHTML = '<div class="empty-tip">暂无已下载图片</div>';
+      return;
+    }
+    grid.innerHTML = data.items.map(function (it) {
+      return '<div class="thumb">' +
+        '<img loading="lazy" src="' + it.url + '" title="' + escapeHtml(it.category) + '">' +
+        '<div class="name" title="' + escapeHtml(it.filename) + '">' + escapeHtml(it.filename) + '</div>' +
+        '<button onclick="markReference(\'' + escapeHtml(it.filename) + '\')">设为参考图</button>' +
+        '</div>';
+    }).join('');
+  } catch (e) { /* ignore */ }
+}
+
+async function refreshReferences() {
+  try {
+    const res = await fetch('/api/references');
+    const data = await res.json();
+    const grid = document.getElementById('ref-grid');
+    document.getElementById('ref-count').textContent =
+      (data.items || []).length ? '(' + data.items.length + ' 张)' : '';
+    if (!data.items || !data.items.length) {
+      grid.innerHTML = '<div class="empty-tip">暂无参考图，可从左侧图片库标记，或在对话框输入"把 xxx.jpg 设为参考图"</div>';
+      return;
+    }
+    grid.innerHTML = data.items.map(function (it) {
+      return '<div class="thumb">' +
+        '<img loading="lazy" src="' + it.url + '" title="' + escapeHtml(it.category || '') + '">' +
+        '<div class="name" title="' + escapeHtml(it.filename) + '">' + escapeHtml(it.filename) + '</div>' +
+        '<button class="del" onclick="removeReference(\'' + escapeHtml(it.filename) + '\')">移除</button>' +
+        '</div>';
+    }).join('');
+  } catch (e) { /* ignore */ }
+}
+
+async function markReference(filename) {
+  try {
+    const res = await fetch('/api/reference', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({filename: filename})
+    });
+    const data = await res.json();
+    if (data.success) { refreshReferences(); refreshState(); }
+    else { alert('标记失败: ' + (data.error || '未知错误')); }
+  } catch (e) { alert('标记失败: ' + e); }
+}
+
+async function removeReference(filename) {
+  try {
+    const res = await fetch('/api/reference/remove', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({filename: filename})
+    });
+    const data = await res.json();
+    if (data.success) { refreshReferences(); refreshState(); }
+    else { alert('移除失败: ' + (data.error || '未知错误')); }
+  } catch (e) { alert('移除失败: ' + e); }
+}
+
+document.getElementById('chat-input').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+
+// ---- 需求理解审核 ---- //
+let understandingDirty = false;
+
+async function refreshUnderstanding() {
+  try {
+    const res = await fetch('/api/understanding/report');
+    const d = await res.json();
+    const banner = document.getElementById('review-banner');
+    const card = document.getElementById('review-card');
+    if (d.pending) {
+      banner.style.display = 'block';
+      card.style.display = 'block';
+      document.getElementById('review-path').textContent = d.report_path || '';
+      const ta = document.getElementById('review-content');
+      // 不覆盖用户正在编辑的内容
+      if (!understandingDirty && ta.value !== d.content) {
+        ta.value = d.content;
+      }
+    } else {
+      banner.style.display = 'none';
+      card.style.display = 'none';
+      understandingDirty = false;
+    }
+  } catch (e) { /* server busy, retry next tick */ }
+}
+
+async function loadReport() {
+  understandingDirty = false;
+  await refreshUnderstanding();
+}
+
+async function submitReview(action) {
+  const content = document.getElementById('review-content').value;
+  const reply = document.getElementById('review-reply');
+  if (action === 'accept' && !content.trim()) {
+    reply.textContent = '内容为空，无法提交'; return;
+  }
+  const tip = action === 'skip'
+    ? '确定跳过人工审核，直接采用 LLM 原始结果？'
+    : '确定提交当前编辑内容？';
+  if (!confirm(tip)) return;
+  try {
+    const res = await fetch('/api/understanding/review', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: action, content: content})
+    });
+    const d = await res.json();
+    if (d.success) {
+      reply.textContent = '已提交，主流程即将继续';
+      understandingDirty = false;
+      refreshUnderstanding();
+    } else {
+      reply.textContent = '提交失败: ' + (d.error || '未知错误');
+    }
+  } catch (e) {
+    reply.textContent = '提交失败: ' + e;
+  }
+}
+
+document.getElementById('review-content').addEventListener('input', function () {
+  understandingDirty = true;
+});
+
+refreshState(); refreshHistory(); refreshGallery(); refreshReferences();
+refreshUnderstanding();
+setInterval(refreshState, 5000);
+setInterval(refreshHistory, 5000);
+setInterval(refreshGallery, 15000);
+setInterval(refreshReferences, 15000);
+setInterval(refreshUnderstanding, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>图片质量审核</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f5f5;
+            color: #333;
+        }
+
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px;
+            text-align: center;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+
+        .header h1 {
+            font-size: 24px;
+            margin-bottom: 10px;
+        }
+
+        .header .stats {
+            font-size: 14px;
+            opacity: 0.9;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 20px auto;
+            padding: 0 20px;
+        }
+
+        .controls {
+            background: white;
+            padding: 15px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.05);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+
+        .controls .btn {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 500;
+            transition: all 0.2s;
+        }
+
+        .btn-delete-all {
+            background: #ff4757;
+            color: white;
+        }
+
+        .btn-delete-all:hover {
+            background: #ff6b81;
+        }
+
+        .btn-keep-all {
+            background: #2ed573;
+            color: white;
+        }
+
+        .btn-keep-all:hover {
+            background: #7bed9f;
+        }
+
+        .btn-submit {
+            background: #1e90ff;
+            color: white;
+        }
+
+        .btn-submit:hover {
+            background: #70a1ff;
+        }
+
+        .progress-bar {
+            width: 100%;
+            height: 8px;
+            background: #e0e0e0;
+            border-radius: 4px;
+            overflow: hidden;
+            margin-top: 10px;
+        }
+
+        .progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea, #764ba2);
+            transition: width 0.3s;
+        }
+
+        .image-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 20px;
+        }
+
+        .image-card {
+            background: white;
+            border-radius: 10px;
+            overflow: hidden;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.05);
+            transition: all 0.3s;
+        }
+
+        .image-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 20px rgba(0,0,0,0.1);
+        }
+
+        .image-card.deleted {
+            opacity: 0.5;
+            border: 2px solid #ff4757;
+        }
+
+        .image-card.kept {
+            border: 2px solid #2ed573;
+        }
+
+        .image-wrapper {
+            position: relative;
+            width: 100%;
+            height: 250px;
+            overflow: hidden;
+            background: #f0f0f0;
+        }
+
+        .image-wrapper img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .image-info {
+            padding: 15px;
+        }
+
+        .image-info .filename {
+            font-weight: 600;
+            font-size: 14px;
+            color: #333;
+            margin-bottom: 10px;
+            word-break: break-all;
+        }
+
+        .image-info .scores {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 10px;
+        }
+
+        .score-item {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .score-label {
+            font-size: 11px;
+            color: #666;
+        }
+
+        .score-value {
+            font-size: 18px;
+            font-weight: 700;
+        }
+
+        .score-low {
+            color: #ff4757;
+        }
+
+        .score-medium {
+            color: #ffa502;
+        }
+
+        .score-high {
+            color: #2ed573;
+        }
+
+        .image-info .keyword {
+            font-size: 12px;
+            color: #666;
+            margin-bottom: 5px;
+        }
+
+        .image-info .content {
+            font-size: 12px;
+            color: #888;
+            margin-bottom: 10px;
+            max-height: 40px;
+            overflow: hidden;
+        }
+
+        .image-info .comments {
+            font-size: 12px;
+            color: #666;
+            background: #f8f9fa;
+            padding: 8px;
+            border-radius: 5px;
+            margin-bottom: 15px;
+            max-height: 60px;
+            overflow-y: auto;
+        }
+
+        .action-buttons {
+            display: flex;
+            gap: 10px;
+        }
+
+        .action-buttons .btn {
+            flex: 1;
+            padding: 10px;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        .btn-keep {
+            background: #2ed573;
+            color: white;
+        }
+
+        .btn-keep:hover {
+            background: #7bed9f;
+        }
+
+        .btn-keep.active {
+            background: #2ed573;
+            box-shadow: 0 0 0 3px rgba(46, 213, 115, 0.3);
+        }
+
+        .btn-delete {
+            background: #ff4757;
+            color: white;
+        }
+
+        .btn-delete:hover {
+            background: #ff6b81;
+        }
+
+        .btn-delete.active {
+            background: #ff4757;
+            box-shadow: 0 0 0 3px rgba(255, 71, 87, 0.3);
+        }
+
+        .status-badge {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            padding: 5px 10px;
+            border-radius: 15px;
+            font-size: 12px;
+            font-weight: 600;
+            color: white;
+        }
+
+        .badge-pending {
+            background: #ffa502;
+        }
+
+        .badge-deleted {
+            background: #ff4757;
+        }
+
+        .badge-kept {
+            background: #2ed573;
+        }
+
+        .empty-state {
+            text-align: center;
+            padding: 60px 20px;
+            color: #666;
+        }
+
+        .empty-state h2 {
+            margin-bottom: 10px;
+        }
+
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.5);
+            z-index: 1000;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .modal.active {
+            display: flex;
+        }
+
+        .modal-content {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            max-width: 400px;
+            text-align: center;
+        }
+
+        .modal-content h3 {
+            margin-bottom: 15px;
+        }
+
+        .modal-content p {
+            margin-bottom: 20px;
+            color: #666;
+        }
+
+        .modal-buttons {
+            display: flex;
+            gap: 10px;
+            justify-content: center;
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            padding: 15px 25px;
+            background: #333;
+            color: white;
+            border-radius: 5px;
+            font-size: 14px;
+            z-index: 1001;
+            transform: translateY(100px);
+            opacity: 0;
+            transition: all 0.3s;
+        }
+
+        .toast.show {
+            transform: translateY(0);
+            opacity: 1;
+        }
+
+        @media (max-width: 768px) {
+            .image-grid {
+                grid-template-columns: 1fr;
+            }
+
+            .controls {
+                flex-direction: column;
+            }
+
+            .controls .btn {
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>图片质量审核</h1>
+        <div class="stats">
+            待审核: <span id="pending-count">{{ total }}</span> 张 |
+            已删除: <span id="deleted-count">0</span> 张 |
+            已保留: <span id="kept-count">0</span> 张
+        </div>
+        <div class="progress-bar">
+            <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+        </div>
+    </div>
+
+    <div class="container">
+        <div class="controls">
+            <div>
+                <button class="btn btn-delete-all" onclick="markAllDelete()">全部删除</button>
+                <button class="btn btn-keep-all" onclick="markAllKeep()">全部保留</button>
+            </div>
+            <div>
+                <button class="btn btn-submit" onclick="submitReview()">提交审核结果</button>
+            </div>
+        </div>
+
+        <div class="image-grid" id="image-grid">
+            {% for img in images %}
+            <div class="image-card" id="card-{{ loop.index0 }}" data-index="{{ loop.index0 }}">
+                <div class="image-wrapper">
+                    <img src="/images/{{ img.filename }}" alt="{{ img.filename }}" loading="lazy">
+                    <span class="status-badge badge-pending" id="badge-{{ loop.index0 }}">待审核</span>
+                </div>
+                <div class="image-info">
+                    <div class="filename">{{ img.filename }}</div>
+                    <div class="scores">
+                        <div class="score-item">
+                            <span class="score-label">综合分数</span>
+                            <span class="score-value {{ 'score-low' if img.score < 4 else ('score-medium' if img.score < 7 else 'score-high') }}">
+                                {{ "%.1f"|format(img.score) }}
+                            </span>
+                        </div>
+                        <div class="score-item">
+                            <span class="score-label">内容相关性</span>
+                            <span class="score-value {{ 'score-low' if img.relevance_score < 4 else ('score-medium' if img.relevance_score < 7 else 'score-high') }}">
+                                {{ "%.1f"|format(img.relevance_score) }}
+                            </span>
+                        </div>
+                    </div>
+                    <div class="keyword">搜索关键词: {{ img.search_keyword }}</div>
+                    <div class="content">图片内容: {{ img.image_content or '无法识别' }}</div>
+                    <div class="comments">{{ img.comments or '无评语' }}</div>
+                    <div class="action-buttons">
+                        <button class="btn btn-keep" id="keep-{{ loop.index0 }}" onclick="markKeep({{ loop.index0 }})">
+                            ✓ 保留
+                        </button>
+                        <button class="btn btn-delete" id="delete-{{ loop.index0 }}" onclick="markDelete({{ loop.index0 }})">
+                            ✗ 删除
+                        </button>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+
+        {% if not images %}
+        <div class="empty-state">
+            <h2>没有需要审核的图片</h2>
+            <p>所有图片都已通过质量评估</p>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- 确认对话框 -->
+    <div class="modal" id="confirm-modal">
+        <div class="modal-content">
+            <h3>确认提交</h3>
+            <p id="modal-message">确定要提交审核结果吗？</p>
+            <div class="modal-buttons">
+                <button class="btn btn-keep" onclick="closeModal()">取消</button>
+                <button class="btn btn-delete" onclick="confirmSubmit()">确认</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 提示框 -->
+    <div class="toast" id="toast"></div>
+
+    <script>
+        // 存储每张图片的审核决定
+        const decisions = {};
+        const totalImages = {{ total }};
+        let deletedCount = 0;
+        let keptCount = 0;
+
+        // 标记保留
+        function markKeep(index) {
+            decisions[index] = 'keep';
+
+            // 更新UI
+            const card = document.getElementById(`card-${index}`);
+            const badge = document.getElementById(`badge-${index}`);
+            const keepBtn = document.getElementById(`keep-${index}`);
+            const deleteBtn = document.getElementById(`delete-${index}`);
+
+            card.className = 'image-card kept';
+            badge.className = 'status-badge badge-kept';
+            badge.textContent = '已保留';
+            keepBtn.className = 'btn btn-keep active';
+            deleteBtn.className = 'btn btn-delete';
+
+            updateStats();
+        }
+
+        // 标记删除
+        function markDelete(index) {
+            decisions[index] = 'delete';
+
+            // 更新UI
+            const card = document.getElementById(`card-${index}`);
+            const badge = document.getElementById(`badge-${index}`);
+            const keepBtn = document.getElementById(`keep-${index}`);
+            const deleteBtn = document.getElementById(`delete-${index}`);
+
+            card.className = 'image-card deleted';
+            badge.className = 'status-badge badge-deleted';
+            badge.textContent = '待删除';
+            keepBtn.className = 'btn btn-keep';
+            deleteBtn.className = 'btn btn-delete active';
+
+            updateStats();
+        }
+
+        // 全部删除
+        function markAllDelete() {
+            for (let i = 0; i < totalImages; i++) {
+                if (!decisions[i]) {
+                    markDelete(i);
+                }
+            }
+            showToast('已标记全部删除');
+        }
+
+        // 全部保留
+        function markAllKeep() {
+            for (let i = 0; i < totalImages; i++) {
+                if (!decisions[i]) {
+                    markKeep(i);
+                }
+            }
+            showToast('已标记全部保留');
+        }
+
+        // 更新统计
+        function updateStats() {
+            deletedCount = Object.values(decisions).filter(d => d === 'delete').length;
+            keptCount = Object.values(decisions).filter(d => d === 'keep').length;
+            const pendingCount = totalImages - deletedCount - keptCount;
+
+            document.getElementById('pending-count').textContent = pendingCount;
+            document.getElementById('deleted-count').textContent = deletedCount;
+            document.getElementById('kept-count').textContent = keptCount;
+
+            // 更新进度条
+            const progress = ((deletedCount + keptCount) / totalImages) * 100;
+            document.getElementById('progress-fill').style.width = `${progress}%`;
+        }
+
+        // 显示提示框
+        function showToast(message) {
+            const toast = document.getElementById('toast');
+            toast.textContent = message;
+            toast.classList.add('show');
+
+            setTimeout(() => {
+                toast.classList.remove('show');
+            }, 2000);
+        }
+
+        // 显示确认对话框
+        function submitReview() {
+            const undecided = totalImages - Object.keys(decisions).length;
+
+            if (undecided > 0) {
+                document.getElementById('modal-message').textContent =
+                    `还有 ${undecided} 张图片未审核，这些图片将默认保留。确定要提交吗？`;
+            } else {
+                document.getElementById('modal-message').textContent =
+                    `确定要提交审核结果吗？将删除 ${deletedCount} 张图片。`;
+            }
+
+            document.getElementById('confirm-modal').classList.add('active');
+        }
+
+        // 关闭对话框
+        function closeModal() {
+            document.getElementById('confirm-modal').classList.remove('active');
+        }
+
+        // 确认提交
+        function confirmSubmit() {
+            closeModal();
+
+            // 收集要删除的图片
+            const toDelete = [];
+            for (let i = 0; i < totalImages; i++) {
+                if (decisions[i] === 'delete') {
+                    toDelete.push(i);
+                }
+            }
+
+            // 发送到服务器
+            fetch('/api/submit', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    to_delete: toDelete
+                })
+            })
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                if (data.success) {
+                    showToast(`审核完成！已删除 ${data.deleted_count} 张图片`);
+                    // 更新统计信息
+                    document.getElementById('deleted-count').textContent = data.deleted_count;
+                    document.getElementById('pending-count').textContent = 0;
+                    
+                    // 重置所有卡片为已处理状态
+                    for (let i = 0; i < totalImages; i++) {
+                        const card = document.getElementById(`card-${i}`);
+                        const badge = document.getElementById(`badge-${i}`);
+                        if (decisions[i] === 'delete') {
+                            card.style.opacity = '0.5';
+                            badge.className = 'status-badge badge-deleted';
+                            badge.textContent = '已删除';
+                        }
+                    }
+                    
+                    // 显示完成信息
+                    setTimeout(() => {
+                        document.body.innerHTML = `
+                            <div style="text-align: center; padding: 50px;">
+                                <h1>审核完成</h1>
+                                <p>已删除 ${data.deleted_count} 张图片</p>
+                                <p>您可以安全关闭此窗口返回程序</p>
+                            </div>
+                        `;
+                        // 尝试关闭窗口
+                        try {
+                            window.close();
+                        } catch(e) {
+                            console.log('无法自动关闭窗口，请手动关闭');
+                        }
+                    }, 2000);
+                } else {
+                    showToast('提交失败: ' + (data.error || '未知错误'));
+                }
+            })
+            .catch(error => {
+                console.error('提交错误:', error);
+                showToast('提交失败: ' + error.message);
+            });
+        }
+
+        // 键盘快捷键
+        document.addEventListener('keydown', function(e) {
+            // Esc 关闭对话框
+            if (e.key === 'Escape') {
+                closeModal();
+            }
+        });
+    </script>
+</body>
+</html>
