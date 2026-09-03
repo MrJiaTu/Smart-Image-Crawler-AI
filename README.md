@@ -4,30 +4,27 @@ AI 驱动的图片批量采集与质量评估系统：给它一份中文需求�
 
 An AI-powered image crawler that reads a requirement document, expands search keywords with LLMs, downloads from Unsplash/Pexels, reviews image quality with a vision model, and keeps improving its search strategy over iterations — with resumable, quota-aware long runs.
 
-- 中文说明见下文，English overview 在文末
-- 配置项完整清单：[CONFIGURATION.md](CONFIGURATION.md) 与 [config_example.env](config_example.env)（每项都有注释）
+## 🌐 语言 / Languages
+
+- [**中文说明**](#中文说明) —— 完整文档：能力、工作流、配置、数据结构、运维脚本
+- [**English**](#english) — full documentation: features, pipeline, configuration, data layout, maintenance
+- 逐项配置注释 / every option documented: [config_example.env](config_example.env)（英文注释）· [CONFIGURATION.md](CONFIGURATION.md)
 
 ---
 
-## 目录
+## 目录 / Contents
 
-- [核心能力](#核心能力)
-- [工作流程](#工作流程)
-- [快速开始](#快速开始)
-- [命令行参数](#命令行参数)
-- [关键配置](#关键配置)
-- [数据存放位置](#数据存放位置)
-- [人工介入通道](#人工介入通道)
-- [断点续爬与需求变更](#断点续爬与需求变更)
-- [项目结构](#项目结构)
-- [维护脚本](#维护脚本)
-- [常见问题](#常见问题)
-- [English Overview](#english-overview)
-- [License](#license)
+**中文**：[核心能力](#核心能力) · [工作流程](#工作流程) · [快速开始](#快速开始) · [命令行参数](#命令行参数) · [关键配置](#关键配置) · [数据存放位置](#数据存放位置) · [人工介入通道](#人工介入通道) · [断点续爬与需求变更](#断点续爬与需求变更) · [项目结构](#项目结构) · [维护脚本](#维护脚本) · [常见问题](#常见问题)
+
+**English**: [Features](#features) · [Pipeline](#pipeline) · [Quick start](#quick-start) · [CLI options](#cli-options) · [Key configuration](#key-configuration) · [Data layout](#data-layout) · [Human-in-the-loop](#human-in-the-loop) · [Resume & requirement changes](#resume--requirement-changes) · [Maintenance scripts](#maintenance-scripts) · [FAQ](#faq)
+
+共用 / Shared: [License](#license)
 
 ---
 
-## 核心能力
+## 中文说明
+
+### 核心能力
 
 | 能力 | 说明 |
 |---|---|
@@ -43,7 +40,7 @@ An AI-powered image crawler that reads a requirement document, expands search ke
 | 运行中人工指挥 | 常驻 Web 控制台，用自然语言下指令（改标准、加/删关键词、暂停某类、全部审核、停止等） |
 | 双存储后端 | JSON 文件（可读）或 SQLite（单文件 + WAL + 索引表，推荐长任务）；JSON → SQLite 自动幂等迁移 |
 
-## 工作流程
+### 工作流程
 
 ```
 docs/ 需求文档(.txt/.md/.doc/.docx + 参考图)
@@ -62,7 +59,7 @@ docs/ 需求文档(.txt/.md/.doc/.docx + 参考图)
    OUTPUT_DIR/final_report.txt + log/pic_agent_YYYYMMDD.log
 ```
 
-## 快速开始
+### 快速开始
 
 **环境要求**：Python 3.12+（`pyproject.toml` 声明 `>=3.12`）。
 
@@ -94,7 +91,7 @@ python main.py
 - 输入 **skip** → 直接采用 LLM 原始解析结果；
 - 也可在 Web 控制台的"需求理解审核"卡片里提交（非交互终端且无 Web 界面时自动 skip）。
 
-## 命令行参数
+### 命令行参数
 
 ```bash
 python main.py [options]
@@ -107,7 +104,7 @@ python main.py [options]
   --help              显示帮助
 ```
 
-## 关键配置
+### 关键配置
 
 完整清单见 [config_example.env](config_example.env)（每项都有注释）与 [CONFIGURATION.md](CONFIGURATION.md)，这里只列最常动的：
 
@@ -134,7 +131,7 @@ python main.py [options]
 | `PEXELS_MAX_REQUESTS_PER_HOUR` | Pexels 每小时搜索配额（官方 200，建议留余量 190） | `190` |
 | `UNSPLASH_ACCESS_KEY` | 支持逗号分隔多个 key 自动轮转以提升吞吐 | — |
 
-## 数据存放位置
+### 数据存放位置
 
 ```
 OUTPUT_DIR/
@@ -150,7 +147,7 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
 
 `.evaluations` / `.references` 等以点开头的目录不会被扫描成分类；数据库文件即使落在 `OUTPUT_DIR` 内也会被去重工具显式排除。
 
-## 人工介入通道
+### 人工介入通道
 
 1. **需求理解审核**（Step 1 之后）：报告含"零、人工需求理解 / 一、LLM 理解结果 / 二、审核标准"三节，改写任意一节并提交即可生效，无需改代码。
 2. **实时控制台** `http://127.0.0.1:<LIVE_CONSOLE_PORT>`：下载运行中用自然语言下指令，例如
@@ -161,13 +158,13 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
    - "停止"
 3. **低质图片网页复核**：评分低于 `MIN_QUALITY_SCORE` 的图片先进待审队列（累计到 `PENDING_REVIEW_FLUSH_THRESHOLD` 或迭代结束时触发处理）：处理时先自动删除分数低于阈值的，未能自动清理的（分数最低的至多 50 张）在网页上勾选删除，网页端口为 `LIVE_CONSOLE_PORT + 1`（避开控制台端口）。`ENABLE_WEB_UI=false` 或未装 Flask 时跳过网页环节，这些图片**留在磁盘不删**，由你事后处理。
 
-## 断点续爬与需求变更
+### 断点续爬与需求变更
 
 - **续爬**：进度、关键词、分类计数、审核标准、已下载 ID 随每轮保存；`Ctrl+C` 中断也会落盘，重启自动恢复，并按磁盘真实文件数重新校准计数（防止账本虚高导致误判"已达标"）。
 - **需求变更检测**：启动时对 `DOCS_DIR` 的文件名/大小/修改时间取指纹。指纹变了 → 判定为新任务，清空上一任务绑定态（分类、关键词、计数、审核标准、迭代号），**但保留已下载 ID 账本**，因此旧图不会被重复下载。日志会先回显旧进度再做判断，属正常顺序。
 - **幽灵分类自动清理**：若某分类既无磁盘图片、又无自身关键词、却仍持有下载账本（历史上从残留目录吸收而来的分类），续爬时会被自动下架，避免它永远占着最高下载优先级、白烧平台配额；其 ID 账本仍保留。可用 `python tool/prune_ghost_categories.py scan` 检查。
 
-## 项目结构
+### 项目结构
 
 | 模块 | 职责 |
 |---|---|
@@ -185,7 +182,7 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
 | `live_channel.py` / `live_console.py` / `live_directive.py` | 指令收件箱、常驻 Web 控制台、自然语言指令 → 结构化动作 |
 | `config.py` / `logger_config.py` / `json_utils.py` | 配置加载、日志、原子写 JSON |
 
-## 维护脚本
+### 维护脚本
 
 ```bash
 python migrate_storage.py status              # 查看当前后端与数据统计
@@ -206,7 +203,7 @@ python tool/prune_ghost_categories.py clean --apply
 python merge_pexels_progress.py --dry-run     # 合并历史 Pexels 进度文件（一次性工具）
 ```
 
-## 常见问题
+### 常见问题
 
 - **一轮只下到几十张就换词？** 正常：Pexels/Unsplash 的搜索接口有每小时配额，重复率高说明该关键词枯竭，反馈循环会自动换。想加速就加 key（Unsplash 支持逗号分隔轮转）或调 `IMAGES_PER_KEYWORD`。
 - **想做一次性全量审核？** `ENABLE_FULL_REVIEW=true` 后在控制台说"全部审核"，或只审核某个分类。默认关闭，因为几十万张的库全量审核极慢。
@@ -217,25 +214,152 @@ python merge_pexels_progress.py --dry-run     # 合并历史 Pexels 进度文件
 
 ---
 
-## English Overview
+## English
 
-**Smart Image Crawler AI** turns a plain requirement document (Chinese or English, `.txt` / `.md` / `.doc` / `.docx`, optionally with reference images) into a self-optimising image collection pipeline:
+### Overview
 
-1. An LLM extracts categories, seed keywords and a review standard from the document; a human can correct the understanding report before the run.
-2. Keywords are expanded per category and scheduled by gap size; images are downloaded concurrently from Unsplash and Pexels under per-platform rate and hourly-quota limits.
-3. A global downloaded-ID ledger (shared across categories, keywords and restarts) prevents duplicate downloads; counts are recalibrated against the files actually on disk.
-4. A vision model scores a `SAMPLE_RATIO` sample per keyword; images below `MIN_QUALITY_SCORE` are queued for deletion, optionally after manual review in the browser.
-5. A feedback loop records keyword effectiveness, retires poor keywords and generates new ones until targets or `MAX_ITERATIONS` are reached.
+**Smart Image Crawler AI** turns a plain requirement document (Chinese or English, `.txt` / `.md` / `.doc` / `.docx`, optionally with reference images) into a self-optimising image collection pipeline: an LLM extracts categories, seed keywords and a review standard; keywords are expanded per category and scheduled by remaining gap; images are downloaded concurrently from Unsplash and Pexels; a vision model scores a sample of them; and a feedback loop keeps rewriting keywords until the targets are met. Everything is persisted, so a crawl interrupted today resumes tomorrow where it stopped.
 
-Everything is persisted, so an interrupted crawl resumes where it stopped; a changed requirement document starts a fresh task while keeping the ID ledger. A resident web console accepts natural-language directives (change the criteria, add/remove keywords, pause a category, set a target, review everything, stop) while downloads are running. Persistence is switchable between plain JSON files and a single SQLite database (auto-migrated, one-way).
+### Features
 
-```bash
-pip install -r requirements.txt
-cp config_example.env config.env    # add your API keys (never committed)
-python main.py                      # drop a requirement doc into docs/ first
+| Capability | Details |
+|---|---|
+| Requirement parsing | Reads every document in `DOCS_DIR`; oversized documents are chunked, parsed and merged back |
+| Reference-image mode | Drop sample images into `DOCS_DIR`: a vision model describes subject / scene / style / tone and derives keywords from them |
+| Human confirmation step | After parsing, an understanding report is written and the run pauses until you accept or edit it |
+| Keyword expansion & scheduling | LLM generates keywords per category, largest gap first; adaptive explore / expand / deepen strategies with per-keyword scorekeeping |
+| Multi-platform download | Unsplash (multiple keys rotated automatically) and Pexels; request interval, concurrency, hourly quota and image size all configurable |
+| Global de-duplication | Downloaded photo IDs are shared across categories, keywords and restarts; counts are recalibrated against the files actually on disk |
+| Quality review | Stratified sampling per keyword (`SAMPLE_RATIO`), 0-10 score plus structured comments; sub-threshold images are auto-deleted, the rest can be reviewed in the browser |
+| Feedback loop | Hit and duplicate rates per keyword are recorded, poor keywords are retired and new ones generated |
+| Resume support | Iteration, keywords, category counts, review criteria and the ID ledger are persisted; `Ctrl+C` is safe |
+| Live steering | A resident web console accepts natural-language directives while downloads are running |
+| Two storage backends | Plain JSON files, or a single SQLite file (WAL + indexed tables, recommended for long runs); JSON -> SQLite migrates automatically and one-way |
+
+### Pipeline
+
+```
+docs/ requirement document (.txt/.md/.doc/.docx + reference images)
+        │  Step 1  LLM understanding -> report -> optional human correction
+        ▼
+   categories + review criteria + seed keywords
+        │  Step 2  iterative download (gap-priority scheduling, global ID dedup)
+        ▼
+   OUTPUT_DIR/<category>/<photo_id>.jpg
+        │  Step 3  sampled vision review -> low scores removed (auto or in browser)
+        ▼
+   Step 4  feedback loop: score keywords, retire poor ones, expand new ones
+        ▼
+   Step 5  TOTAL_IMAGES / all category targets / MAX_ITERATIONS / manual stop
+        ▼
+   OUTPUT_DIR/final_report.txt + log/pic_agent_YYYYMMDD.log
 ```
 
-See the Chinese sections above for the configuration table, data layout and maintenance scripts; [CONFIGURATION.md](CONFIGURATION.md) lists every option.
+### Quick start
+
+Requires Python 3.12+.
+
+```bash
+git clone https://github.com/MrJiaTu/Smart-Image-Crawler-AI.git
+cd Smart-Image-Crawler-AI
+
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt  # or: uv sync
+
+cp config_example.env config.env # fill in your keys; config.env is git-ignored
+# put a requirement document into docs/ (created automatically)
+python main.py
+```
+
+After the first parse the program prints the understanding report path and waits:
+
+- press **Enter** to accept the (optionally edited) report;
+- type **skip** to use the raw LLM result;
+- or submit it from the web console (in a non-interactive terminal with no console, it skips automatically).
+
+### CLI options
+
+```bash
+python main.py [--resume] [--total-images N] [--output-dir DIR] [--docs-dir DIR] [--batch-size N]
+```
+
+### Key configuration
+
+Every option is commented in English inside [config_example.env](config_example.env); these are the ones people change most:
+
+| Option | Purpose | Default |
+|---|---|---|
+| `OUTPUT_DIR` | where images and the database live | `./image_downloads` |
+| `DOCS_DIR` | requirement document directory | `./docs` |
+| `ENABLED_PLATFORMS` | `unsplash` / `pexels` (alias `pixel`) / `unsplash,pexels` / `all` | `all` |
+| `TOTAL_IMAGES` | overall target (checked once every category met its own) | `300` |
+| `IMAGES_PER_CATEGORY` | per-category target | `150` |
+| `IMAGES_PER_KEYWORD` | per-keyword download target | `50` |
+| `SAMPLE_RATIO` | share of images sent to the vision reviewer (`0.1` = 10%) | `0.1` |
+| `MIN_QUALITY_SCORE` | keep threshold, 0-10 | `6.0` |
+| `MAX_ITERATIONS` | iteration budget | `100` |
+| `DUPLICATE_RATE_THRESHOLD` | duplicate rate that marks a keyword exhausted | `0.5` |
+| `ENABLE_FULL_REVIEW` | allow "review everything" / per-category full reviews (slow on big libraries) | `false` |
+| `ENABLE_WEB_UI` | master switch; `false` runs fully headless | `true` |
+| `ENABLE_LIVE_CONSOLE` / `LIVE_CONSOLE_PORT` | resident web console and its port | `true` / `5000` |
+| `STORAGE_BACKEND` | `json` or `sqlite` (recommended for long crawls) | `json` |
+| `DEFAULT_KEYWORD_MODEL` | `doubao` / `deepseek` | `deepseek` |
+| `DEFAULT_EVALUATION_MODEL` | `lmstudio` (local) / `doubao` (multimodal), falls back to the other one | `lmstudio` |
+| `PEXELS_MAX_REQUESTS_PER_HOUR` | search budget, official limit is 200 (keep a margin) | `190` |
+
+### Data layout
+
+```
+OUTPUT_DIR/
+├── <category>/<photo_id>.jpg    downloaded images, grouped by requirement category
+├── .evaluations/                review results and criteria history
+├── .references/                 reference pool (human-approved anchors)
+├── crawler_data.db              single database file when STORAGE_BACKEND=sqlite
+├── final_report.txt             end-of-run statistics
+└── .crawler_progress.json ...   progress and ID ledger when STORAGE_BACKEND=json
+log/pic_agent_YYYYMMDD.log       daily UTF-8 log
+```
+
+Dot-prefixed folders are never scanned as categories, and the database file is explicitly excluded from the image tools even when it sits inside `OUTPUT_DIR`.
+
+### Human-in-the-loop
+
+1. **Understanding review** — the report has three editable sections (human understanding / LLM result / review criteria); edit any of them and submit, no code changes.
+2. **Live console** at `http://127.0.0.1:<LIVE_CONSOLE_PORT>` — natural-language directives while downloading, e.g. "change the criteria to: black and white photos without any person", "add keyword cherry blossom to the flowers category", "pause street photography downloads", "set the architecture target to 5000", "review everything", "stop".
+3. **Browser review of low scores** — images below `MIN_QUALITY_SCORE` are queued (flushed at `PENDING_REVIEW_FLUSH_THRESHOLD` or at the end of an iteration): clearly failing ones are deleted automatically, the remainder (at most 50 lowest scores) are presented in the browser on `LIVE_CONSOLE_PORT + 1`. With `ENABLE_WEB_UI=false` or without Flask this step is skipped and those files stay on disk untouched.
+
+### Resume & requirement changes
+
+- **Resume**: state is saved every iteration and on `Ctrl+C`; on restart the counts are recalibrated from the files actually on disk, so an inflated ledger can never fake a "target met" result.
+- **Requirement changes**: a fingerprint of `DOCS_DIR` (name / size / mtime) is stored with the progress. When it changes, the previous task state (categories, keywords, counts, criteria, iteration) is dropped, **but the downloaded-ID ledger is kept**, so old images are never fetched twice. Expect the log to echo the old progress first - that ordering is by design, the change check needs the stored fingerprint.
+- **Ghost categories**: a category with no images on disk, no keywords of its own, but a non-empty ledger (absorbed from a leftover folder of an earlier task) is dropped on resume instead of stealing the highest download priority forever; its ID ledger survives. Inspect with `python tool/prune_ghost_categories.py scan`.
+
+### Maintenance scripts
+
+```bash
+python migrate_storage.py status              # backend + row counts
+python migrate_storage.py to-sqlite --force   # re-import JSON edits (one-way)
+python migrate_storage.py vacuum              # reclaim database space
+
+python tool/db_inspector.py tables            # tables, rows, indexes
+python tool/db_inspector.py query 'SELECT platform, COUNT(*) FROM downloaded_ids GROUP BY platform'
+python tool/db_inspector.py watch --interval 5     # live read-only dashboard
+
+python tool/dedup_images.py scan              # duplicate photo IDs on disk (read-only)
+python tool/dedup_images.py clean --apply     # keep one copy per ID (db owner first, else largest)
+
+python tool/prune_ghost_categories.py scan    # ghost categories in the saved progress
+python tool/prune_ghost_categories.py clean --apply
+```
+
+### FAQ
+
+- **A keyword stops after a few dozen images?** Normal: search APIs have hourly quotas and a high duplicate rate means the keyword is exhausted; the feedback loop swaps it. Add more Unsplash keys or raise `IMAGES_PER_KEYWORD` to go faster.
+- **Can I review the whole library once?** Set `ENABLE_FULL_REVIEW=true`, then tell the console "review everything" (or a single category). Off by default because full reviews are extremely slow on large collections.
+- **Fully unattended?** `ENABLE_WEB_UI=false`: no pages at all, the LLM result is accepted directly; images below `MIN_QUALITY_SCORE` are still auto-removed, but anything the automatic pass could not handle stays on disk for you.
+- **Local duplicates?** `python tool/dedup_images.py` (dry-run by default, guided by the database).
+- **Switch back from sqlite to json?** Not supported; migration is JSON -> SQLite only, and going back would read stale pre-switch files.
 
 ## License
 
