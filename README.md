@@ -34,8 +34,8 @@ An AI-powered image crawler that reads a requirement document, expands search ke
 | 关键词扩展与调度 | LLM 按分类缺口扩展英文关键词；自适应策略（探索 / 扩展 / 深挖）+ 关键词好坏记账（知识库） |
 | 多平台并发下载 | Unsplash（支持多 key 轮转）、Pexels；请求间隔、并发数、每小时配额、图片尺寸均可配 |
 | 全局去重 | 已下载 photo ID 账本跨分类/跨关键词/跨重启共享，磁盘计数与账本双轨校准，杜绝重复下载 |
-| 质量审核 | 按 `SAMPLE_RATIO` 分层随机抽样，视觉模型打分（0–10）+ 结构化评语；低于 `MIN_QUALITY_SCORE` 的图片自动清理，未能清理的进网页复核列表人工删除 |
-| 反馈闭环 | 每轮统计关键词命中/重复率，标记 poor 关键词、驱动下一轮换词 |
+| 质量审核 | 按 `SAMPLE_RATIO` 分层随机抽样。视觉模型打分（0–10），低分图默认隔离，审核失败的图片留在原处 |
+| 反馈闭环 | 隔离或删除图片后仍保留有效评分，供后续关键词优化使用。审核失败的记录不参与统计 |
 | 断点续爬 | 进度、关键词、分类计数、审核标准、已下载 ID 全部持久化；重启自动恢复并按磁盘真实文件数校准 |
 | 运行中人工指挥 | 常驻 Web 控制台，用自然语言下指令（改标准、加/删关键词、暂停某类、全部审核、停止等） |
 | 双存储后端 | JSON 文件（可读）或 SQLite（单文件 + WAL + 索引表，推荐长任务）；JSON → SQLite 自动幂等迁移 |
@@ -50,7 +50,7 @@ docs/ 需求文档(.txt/.md/.doc/.docx + 参考图)
         │  Step 2  迭代下载（按分类缺口排优先级，全局 ID 去重）
         ▼
    OUTPUT_DIR/<分类>/<photo_id>.jpg
-        │  Step 3  抽样质量评估 → 低质进删除队列 → 网页/自动删除
+        │  Step 3  抽样质量评估 → 默认隔离低分图，保留审核失败的原图
         ▼
    Step 4  反馈循环：关键词效果记账 → 淘汰 poor → 为缺口分类扩展新关键词
         ▼
@@ -71,7 +71,7 @@ cd Smart-Image-Crawler-AI
 # 2. 虚拟环境 + 依赖
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt  # 或：uv sync
+pip install -r requirements.txt  # 或用 uv sync --locked 安装锁定依赖
 
 # 3. 配置（config.env 含密钥，已被 .gitignore 忽略，切勿提交）
 cp config_example.env config.env
@@ -85,11 +85,18 @@ cp config_example.env config.env
 python main.py
 ```
 
-首次解析文档后，程序会打印需求理解报告路径并暂停：
+首次解析成功后，程序会打印需求理解报告路径并暂停。若需求解析模型不可用或解析失败，程序会停止本次采集。
 
 - 按 **回车** → 采用报告里（你编辑过的）结果；
 - 输入 **skip** → 直接采用 LLM 原始解析结果；
 - 也可在 Web 控制台的"需求理解审核"卡片里提交（非交互终端且无 Web 界面时自动 skip）。
+
+**离线回归测试**只需在项目根目录运行以下命令，无需创建 `config.env` 或填写密钥。
+
+```bash
+uv sync --locked
+.venv/bin/python -m unittest discover -v
+```
 
 ### 命令行参数
 
@@ -97,31 +104,36 @@ python main.py
 python main.py [options]
 
   --resume            继续上一次任务（等价于自动检测到进度后的续爬）
-  --total-images N    覆盖目标总量 TOTAL_IMAGES
+  --total-images N    设置总量上限，优先于需求文档和配置
   --output-dir DIR    覆盖图片输出目录 OUTPUT_DIR
   --docs-dir DIR      覆盖需求文档目录 DOCS_DIR
-  --batch-size N      覆盖批量下载大小
+  --batch-size N      设置单个关键词每批下载上限，覆盖 IMAGES_PER_KEYWORD
   --help              显示帮助
 ```
+
+数量须为正整数。程序优先使用 `--total-images`，其次使用需求报告中的 `requirements.total_images`。明确指定总量时，程序将上限均分给各分类，余数逐类分配。若文档仅指定 `requirements.per_category`，总量由每类数量乘以分类数得出。都未指定时，按配置中的总目标和每类目标计算，详见[配置指南](CONFIGURATION.md)。
 
 ### 关键配置
 
 完整清单见 [config_example.env](config_example.env)（每项都有注释）与 [CONFIGURATION.md](CONFIGURATION.md)，这里只列最常动的：
 
-| 配置项 | 作用 | 默认值 |
+| 配置项 | 作用 | 模板值 |
 |---|---|---|
 | `OUTPUT_DIR` | 图片与数据库存放目录 | `./image_downloads` |
 | `DOCS_DIR` | 需求文档目录 | `./docs` |
 | `ENABLED_PLATFORMS` | `unsplash` / `pexels`（别名 `pixel`）/ `unsplash,pexels` / `all` | `all` |
-| `TOTAL_IMAGES` | 目标总量（所有分类达标后才检查它） | `300` |
+| `TOTAL_IMAGES` | 未指定数量时的总目标 | `300` |
 | `IMAGES_PER_CATEGORY` | 每个分类目标数 | `150` |
-| `IMAGES_PER_KEYWORD` | 单个关键词目标下载量 | `50` |
+| `IMAGES_PER_KEYWORD` | 每个关键词每批最多下载的张数，同时受分类剩余缺口限制 | `50` |
 | `SAMPLE_RATIO` | 质量评估抽样比例（`0.1` = 10%） | `0.1` |
 | `MIN_QUALITY_SCORE` | 保留分数线（0–10） | `6.0` |
+| `ENABLE_QUARANTINE` | 将有效评分低于分数线的图片移至 `.quarantine/` | `true` |
+| `AUTO_DELETE` | 开启后永久删除低分图，优先于隔离 | `false` |
+| `EVAL_MAX_RETRIES` | 视觉模型请求超时或返回无效评分后的额外重试次数 | `2` |
 | `MAX_ITERATIONS` | 最大迭代轮数 | `100` |
 | `DUPLICATE_RATE_THRESHOLD` | 关键词重复率红线（触发换词） | `0.5` |
 | `ENABLE_FULL_REVIEW` | 是否允许"全部审核 / 分类全量审核"指令（大库极慢，默认关） | `false` |
-| `ENABLE_WEB_UI` | 前端总开关：`false` = 完全无人值守（低质图片留在磁盘人工处理） | `true` |
+| `ENABLE_WEB_UI` | 网页总开关，关闭后仍执行配置的隔离或删除策略 | `true` |
 | `ENABLE_LIVE_CONSOLE` / `LIVE_CONSOLE_PORT` | 常驻控制台及其端口 | `true` / `5000` |
 | `STORAGE_BACKEND` | `json` 或 `sqlite`（长任务推荐 `sqlite`） | `json` |
 | `STORAGE_SQLITE_FILE` | 数据库文件路径，留空 = `OUTPUT_DIR/crawler_data.db` | 空 |
@@ -137,6 +149,7 @@ python main.py [options]
 OUTPUT_DIR/
 ├── <分类名>/<photo_id>.jpg      下载的图片按需求分类归档
 ├── .evaluations/                评估结果与审核标准历史
+├── .quarantine/                 隔离的低分图，不计入分类进度
 ├── .references/                 参考图池（人工标记的评分锚点）
 ├── crawler_data.db              STORAGE_BACKEND=sqlite 时的单文件数据库
 ├── final_report.txt             结束时的统计报告
@@ -155,13 +168,13 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
    - "给花卉图片加关键词 cherry blossom"、"删掉分类 old"
    - "暂停街景图片下载"、"恢复街景图片下载"、"建筑图片目标改成 5000"
    - "全部审核"（需 `ENABLE_FULL_REVIEW=true`，完成后自动回到抽样）
-   - "停止"
-3. **低质图片网页复核**：评分低于 `MIN_QUALITY_SCORE` 的图片先进待审队列（累计到 `PENDING_REVIEW_FLUSH_THRESHOLD` 或迭代结束时触发处理）：处理时先自动删除分数低于阈值的，未能自动清理的（分数最低的至多 50 张）在网页上勾选删除，网页端口为 `LIVE_CONSOLE_PORT + 1`（避开控制台端口）。`ENABLE_WEB_UI=false` 或未装 Flask 时跳过网页环节，这些图片**留在磁盘不删**，由你事后处理。
+   - “暂停”“恢复”“停止”（或 `pause`、`resume`、`stop`）由程序直接识别，无需模型。指令解析失败时保留原审核标准。
+3. **低分图人工复核**。同时设置 `AUTO_DELETE=false` 和 `ENABLE_QUARANTINE=false` 后，可在 `LIVE_CONSOLE_PORT + 1` 端口的复核页勾选删除。若配置了 `ENABLE_WEB_UI=false`，文件保留在原处。
 
 ### 断点续爬与需求变更
 
 - **续爬**：进度、关键词、分类计数、审核标准、已下载 ID 随每轮保存；`Ctrl+C` 中断也会落盘，重启自动恢复，并按磁盘真实文件数重新校准计数（防止账本虚高导致误判"已达标"）。
-- **需求变更检测**：启动时对 `DOCS_DIR` 的文件名/大小/修改时间取指纹。指纹变了 → 判定为新任务，清空上一任务绑定态（分类、关键词、计数、审核标准、迭代号），**但保留已下载 ID 账本**，因此旧图不会被重复下载。日志会先回显旧进度再做判断，属正常顺序。
+- **需求变更检测**。程序在解析成功后保存本次输入的内容指纹。运行中修改文档，后续进度保存仍沿用原指纹。重启时检测到变更会重新解析并保留已下载 ID。分类按完整名称匹配目录，避免把“猫”并入“熊猫”。
 - **幽灵分类自动清理**：若某分类既无磁盘图片、又无自身关键词、却仍持有下载账本（历史上从残留目录吸收而来的分类），续爬时会被自动下架，避免它永远占着最高下载优先级、白烧平台配额；其 ID 账本仍保留。可用 `python tool/prune_ghost_categories.py scan` 检查。
 
 ### 项目结构
@@ -207,7 +220,7 @@ python merge_pexels_progress.py --dry-run     # 合并历史 Pexels 进度文件
 
 - **一轮只下到几十张就换词？** 正常：Pexels/Unsplash 的搜索接口有每小时配额，重复率高说明该关键词枯竭，反馈循环会自动换。想加速就加 key（Unsplash 支持逗号分隔轮转）或调 `IMAGES_PER_KEYWORD`。
 - **想做一次性全量审核？** `ENABLE_FULL_REVIEW=true` 后在控制台说"全部审核"，或只审核某个分类。默认关闭，因为几十万张的库全量审核极慢。
-- **想要全自动无人值守？** `ENABLE_WEB_UI=false`：不启动任何网页，需求理解直接采用 LLM 原始结果；低于 `MIN_QUALITY_SCORE` 的图片仍会被自动删除，但未能自动清理的那批会一直留在磁盘，需事后自己审（或适当调低 `MIN_QUALITY_SCORE` 放宽保留标准）。
+- **想要全自动无人值守？** 设为 `ENABLE_WEB_UI=false`，在非交互终端运行。程序自动采用成功解析的结果，低分图默认移入隔离目录。
 - **本地图片重复了怎么办？** `tool/dedup_images.py`（数据库归属优先，默认 dry-run）。
 - **切到 sqlite 还能切回 json 吗？** 不能，迁移仅支持 JSON → SQLite 单向；改回 json 会读到切换前的过期文件。
 - **Windows 控制台中文/编码报错？** 日志按天写入 `log/pic_agent_YYYYMMDD.log`（UTF-8），以文件为准。
@@ -230,8 +243,8 @@ python merge_pexels_progress.py --dry-run     # 合并历史 Pexels 进度文件
 | Keyword expansion & scheduling | LLM generates keywords per category, largest gap first; adaptive explore / expand / deepen strategies with per-keyword scorekeeping |
 | Multi-platform download | Unsplash (multiple keys rotated automatically) and Pexels; request interval, concurrency, hourly quota and image size all configurable |
 | Global de-duplication | Downloaded photo IDs are shared across categories, keywords and restarts; counts are recalibrated against the files actually on disk |
-| Quality review | Stratified sampling per keyword (`SAMPLE_RATIO`), 0-10 score plus structured comments; sub-threshold images are auto-deleted, the rest can be reviewed in the browser |
-| Feedback loop | Hit and duplicate rates per keyword are recorded, poor keywords are retired and new ones generated |
+| Quality review | A vision model scores a stratified sample per keyword (`SAMPLE_RATIO`) from 0 to 10. Low scores trigger quarantine by default. Failed reviews leave files in place |
+| Feedback loop | Keyword statistics retain valid scores after quarantine or deletion and exclude failed reviews |
 | Resume support | Iteration, keywords, category counts, review criteria and the ID ledger are persisted; `Ctrl+C` is safe |
 | Live steering | A resident web console accepts natural-language directives while downloads are running |
 | Two storage backends | Plain JSON files, or a single SQLite file (WAL + indexed tables, recommended for long runs); JSON -> SQLite migrates automatically and one-way |
@@ -246,7 +259,7 @@ docs/ requirement document (.txt/.md/.doc/.docx + reference images)
         │  Step 2  iterative download (gap-priority scheduling, global ID dedup)
         ▼
    OUTPUT_DIR/<category>/<photo_id>.jpg
-        │  Step 3  sampled vision review -> low scores removed (auto or in browser)
+        │  Step 3  sampled vision review -> quarantine low scores by default
         ▼
    Step 4  feedback loop: score keywords, retire poor ones, expand new ones
         ▼
@@ -265,18 +278,25 @@ cd Smart-Image-Crawler-AI
 
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt  # or: uv sync
+pip install -r requirements.txt  # or use uv sync --locked for pinned dependencies
 
 cp config_example.env config.env # fill in your keys; config.env is git-ignored
 # put a requirement document into docs/ (created automatically)
 python main.py
 ```
 
-After the first parse the program prints the understanding report path and waits:
+After a successful first parse, the program prints the report path and waits. If the parsing model is unavailable or parsing fails, the crawler stops before downloading any images.
 
-- press **Enter** to accept the (optionally edited) report;
-- type **skip** to use the raw LLM result;
-- or submit it from the web console (in a non-interactive terminal with no console, it skips automatically).
+- Press **Enter** to accept the report, including any edits.
+- Type **skip** to use the raw LLM result.
+- You can also submit from the web console. In a non-interactive terminal with no web console, the crawler skips this step automatically.
+
+**Offline regression tests** run from the project root without `config.env` or API credentials.
+
+```bash
+uv sync --locked
+.venv/bin/python -m unittest discover -v
+```
 
 ### CLI options
 
@@ -284,24 +304,29 @@ After the first parse the program prints the understanding report path and waits
 python main.py [--resume] [--total-images N] [--output-dir DIR] [--docs-dir DIR] [--batch-size N]
 ```
 
+Use positive integers for counts. `--total-images` overrides `requirements.total_images` in the reviewed document. Either sets a hard cap shared equally among categories, distributing any remainder one image at a time. If the document only specifies `requirements.per_category`, the crawler multiplies it by the category count to get the total. With no explicit counts, it uses the larger of `IMAGES_PER_CATEGORY` and `TOTAL_IMAGES` divided by the category count, rounded up. `--batch-size` overrides the per-keyword limit for each batch.
+
 ### Key configuration
 
 Every option is commented in English inside [config_example.env](config_example.env); these are the ones people change most:
 
-| Option | Purpose | Default |
+| Option | Purpose | Template value |
 |---|---|---|
 | `OUTPUT_DIR` | where images and the database live | `./image_downloads` |
 | `DOCS_DIR` | requirement document directory | `./docs` |
 | `ENABLED_PLATFORMS` | `unsplash` / `pexels` (alias `pixel`) / `unsplash,pexels` / `all` | `all` |
-| `TOTAL_IMAGES` | overall target (checked once every category met its own) | `300` |
+| `TOTAL_IMAGES` | overall target when no explicit counts are supplied | `300` |
 | `IMAGES_PER_CATEGORY` | per-category target | `150` |
-| `IMAGES_PER_KEYWORD` | per-keyword download target | `50` |
+| `IMAGES_PER_KEYWORD` | maximum downloads per keyword per batch, limited by the category gap | `50` |
 | `SAMPLE_RATIO` | share of images sent to the vision reviewer (`0.1` = 10%) | `0.1` |
 | `MIN_QUALITY_SCORE` | keep threshold, 0-10 | `6.0` |
+| `ENABLE_QUARANTINE` | move images with valid scores below the threshold to `.quarantine/` | `true` |
+| `AUTO_DELETE` | permanently delete low-scoring images, overriding quarantine | `false` |
+| `EVAL_MAX_RETRIES` | additional attempts for transient vision request errors and invalid scores | `2` |
 | `MAX_ITERATIONS` | iteration budget | `100` |
 | `DUPLICATE_RATE_THRESHOLD` | duplicate rate that marks a keyword exhausted | `0.5` |
 | `ENABLE_FULL_REVIEW` | allow "review everything" / per-category full reviews (slow on big libraries) | `false` |
-| `ENABLE_WEB_UI` | master switch; `false` runs fully headless | `true` |
+| `ENABLE_WEB_UI` | controls web pages independently of quarantine and deletion | `true` |
 | `ENABLE_LIVE_CONSOLE` / `LIVE_CONSOLE_PORT` | resident web console and its port | `true` / `5000` |
 | `STORAGE_BACKEND` | `json` or `sqlite` (recommended for long crawls) | `json` |
 | `DEFAULT_KEYWORD_MODEL` | `doubao` / `deepseek` | `deepseek` |
@@ -314,6 +339,7 @@ Every option is commented in English inside [config_example.env](config_example.
 OUTPUT_DIR/
 ├── <category>/<photo_id>.jpg    downloaded images, grouped by requirement category
 ├── .evaluations/                review results and criteria history
+├── .quarantine/                 low-scoring images excluded from category counts
 ├── .references/                 reference pool (human-approved anchors)
 ├── crawler_data.db              single database file when STORAGE_BACKEND=sqlite
 ├── final_report.txt             end-of-run statistics
@@ -327,12 +353,13 @@ Dot-prefixed folders are never scanned as categories, and the database file is e
 
 1. **Understanding review** — the report has three editable sections (human understanding / LLM result / review criteria); edit any of them and submit, no code changes.
 2. **Live console** at `http://127.0.0.1:<LIVE_CONSOLE_PORT>` — natural-language directives while downloading, e.g. "change the criteria to: black and white photos without any person", "add keyword cherry blossom to the flowers category", "pause street photography downloads", "set the architecture target to 5000", "review everything", "stop".
-3. **Browser review of low scores** — images below `MIN_QUALITY_SCORE` are queued (flushed at `PENDING_REVIEW_FLUSH_THRESHOLD` or at the end of an iteration): clearly failing ones are deleted automatically, the remainder (at most 50 lowest scores) are presented in the browser on `LIVE_CONSOLE_PORT + 1`. With `ENABLE_WEB_UI=false` or without Flask this step is skipped and those files stay on disk untouched.
+   The crawler handles `pause`, `resume` and `stop` directly in English or Chinese. Failed command parsing leaves review criteria unchanged.
+3. **Browser review of low scores**. Set both `AUTO_DELETE=false` and `ENABLE_QUARANTINE=false` to review files on port `LIVE_CONSOLE_PORT + 1`. With the web UI disabled, these files stay in place.
 
 ### Resume & requirement changes
 
 - **Resume**: state is saved every iteration and on `Ctrl+C`; on restart the counts are recalibrated from the files actually on disk, so an inflated ledger can never fake a "target met" result.
-- **Requirement changes**: a fingerprint of `DOCS_DIR` (name / size / mtime) is stored with the progress. When it changes, the previous task state (categories, keywords, counts, criteria, iteration) is dropped, **but the downloaded-ID ledger is kept**, so old images are never fetched twice. Expect the log to echo the old progress first - that ordering is by design, the change check needs the stored fingerprint.
+- **Requirement changes**. A successful parse records a fingerprint of the input contents. Later progress saves preserve it, so edits made during a run trigger a fresh parse on restart. The crawler retains downloaded IDs and matches category folders by full name.
 - **Ghost categories**: a category with no images on disk, no keywords of its own, but a non-empty ledger (absorbed from a leftover folder of an earlier task) is dropped on resume instead of stealing the highest download priority forever; its ID ledger survives. Inspect with `python tool/prune_ghost_categories.py scan`.
 
 ### Maintenance scripts
@@ -357,7 +384,7 @@ python tool/prune_ghost_categories.py clean --apply
 
 - **A keyword stops after a few dozen images?** Normal: search APIs have hourly quotas and a high duplicate rate means the keyword is exhausted; the feedback loop swaps it. Add more Unsplash keys or raise `IMAGES_PER_KEYWORD` to go faster.
 - **Can I review the whole library once?** Set `ENABLE_FULL_REVIEW=true`, then tell the console "review everything" (or a single category). Off by default because full reviews are extremely slow on large collections.
-- **Fully unattended?** `ENABLE_WEB_UI=false`: no pages at all, the LLM result is accepted directly; images below `MIN_QUALITY_SCORE` are still auto-removed, but anything the automatic pass could not handle stays on disk for you.
+- **Fully unattended?** Set `ENABLE_WEB_UI=false` in a non-interactive terminal. The crawler accepts a successful parse automatically and quarantines low-scoring images by default.
 - **Local duplicates?** `python tool/dedup_images.py` (dry-run by default, guided by the database).
 - **Switch back from sqlite to json?** Not supported; migration is JSON -> SQLite only, and going back would read stale pre-switch files.
 

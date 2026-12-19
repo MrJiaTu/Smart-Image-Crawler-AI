@@ -114,66 +114,24 @@ def _find_json_by_regex(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def parse_evaluation_response(
-    response: str, default_scores: Dict = None,
-) -> Dict[str, Any]:
-    """
-    Parse an LLM evaluation response into a structured dict.
-
-    Args:
-        response: Raw LLM text response.
-        default_scores: Default score values if parsing fails.
-
-    Returns:
-        Dict with score fields, comments, and image_content.
-    """
-    if default_scores is None:
-        default_scores = {
-            "technical_score": 5.0,
-            "relevance_score": 5.0,
-            "aesthetic_score": 5.0,
-            "utility_score": 5.0,
-            "overall_score": 5.0,
-        }
-
+def parse_evaluation_response(response: str) -> Dict[str, Any]:
+    """Parse model scores without turning invalid replies into usable grades."""
     result = extract_json_from_text(response)
-    if result is None:
-        logger.warning("Cannot parse evaluation response, using defaults")
-        return {
-            **default_scores,
-            "comments": "Cannot parse JSON response",
-            "image_content": "Unable to identify",
-        }
+    if not result or "overall_score" not in result or result.get("error"):
+        raise ValueError("No overall score in evaluation response")
 
-    # Ensure all score fields exist and are numeric
-    for field, default_val in default_scores.items():
+    for field in ("overall_score", "technical_score", "relevance_score",
+                  "aesthetic_score", "utility_score"):
         if field not in result:
-            result[field] = default_val
-        elif not isinstance(result[field], (int, float)):
-            try:
-                result[field] = float(result[field])
-            except (ValueError, TypeError):
-                result[field] = default_val
-
-    # Clamp scores to [0, 10]
-    for field in default_scores:
-        if field in result:
-            result[field] = max(0, min(10, result[field]))
-
-    # Compute overall if missing or zero
-    if result.get("overall_score", 0) == 0:
-        scores = [
-            result.get("technical_score", 5.0),
-            result.get("relevance_score", 5.0),
-            result.get("aesthetic_score", 5.0),
-            result.get("utility_score", 5.0),
-        ]
-        result["overall_score"] = sum(scores) / len(scores)
-
-    # Ensure string fields
+            continue
+        score = result[field]
+        if isinstance(score, str):
+            score = float(score)
+        if type(score) not in (int, float) or not 0 <= score <= 10:
+            raise ValueError(f"Invalid {field} in evaluation response")
+        result[field] = score
     result.setdefault("comments", "")
     result.setdefault("image_content", "")
-
     return result
 
 

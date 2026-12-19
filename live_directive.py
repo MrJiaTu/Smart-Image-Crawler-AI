@@ -145,28 +145,29 @@ def _validate_actions(parsed: Dict) -> List[Dict]:
     return valid
 
 
-def parse_directive(text: str, context: Dict) -> Dict:
-    """
-    Parse a natural-language instruction into structured actions.
-
-    Falls back to a single update_criteria action (append original text)
-    when no LLM is available or parsing fails, so human intent is never
-    silently dropped.
-
-    Returns:
-        {"actions": [...], "summary": "..."}
-    """
-    fallback = {
-        "actions": [{"type": "update_criteria", "criteria": text.strip()}],
-        "summary": "无法结构化解析，已作为审核标准补充",
+def control_action(text: str) -> str | None:
+    """Recognise exact control commands without requiring a model."""
+    command = text.strip().casefold().rstrip("。.!！")
+    controls = {
+        "暂停": "pause", "暂停下载": "pause", "pause": "pause",
+        "恢复": "resume", "恢复下载": "resume", "继续": "resume", "resume": "resume",
+        "停止": "stop", "停止下载": "stop", "停止任务": "stop", "stop": "stop",
     }
+    return controls.get(command)
 
-    clients = model_router.route_text()
-    if not clients:
-        logger.warning("[LiveDirective] No text model available, using fallback")
-        return fallback
 
+def parse_directive(text: str, context: Dict) -> Dict:
+    """Handle task controls locally and never turn a failed parse into a rule."""
+    command = control_action(text)
+    if command:
+        return {"actions": [{"type": command}], "summary": command}
+
+    fallback = {"actions": [], "summary": "无法解析指令，未修改任务"}
     try:
+        clients = model_router.route_text()
+        if not clients:
+            logger.warning("[LiveDirective] No text model available, ignoring instruction")
+            return fallback
         prompt = _build_directive_prompt(text, context)
         response = clients[0].generate_text(prompt)
         parsed = extract_json_from_text(response)
@@ -297,6 +298,7 @@ class DirectiveApplier:
         name = action["name"]
         removed_kws = crawler.categories.pop(name, [])
         crawler.progress_manager.category_download_counts.pop(name, None)
+        crawler.progress_manager.target_overrides.pop(name, None)
         crawler.progress_manager.paused_categories.discard(name)
         crawler.progress_manager.paused_review_categories.discard(name)
         for kw in removed_kws:
@@ -315,14 +317,11 @@ class DirectiveApplier:
         return f"更新审核标准: {preview}..."
 
     def _apply_set_target(self, action: Dict) -> str:
-        crawler = self.crawler
-        category = action["category"]
+        category = self._resolve_category_name(action["category"])
+        if category not in self.crawler.categories:
+            return f"未找到分类 {category}，目标未修改"
         count = action["count"]
-        crawler.progress_manager.target_overrides[category] = count
-        if category not in crawler.progress_manager.category_download_counts:
-            crawler.progress_manager.category_download_counts[category] = {
-                "total": 0, "keywords": {},
-            }
+        self.crawler.progress_manager.target_overrides[category] = count
         return f"设置分类目标 {category} = {count}"
 
     def _apply_mark_as_references(self, action: Dict) -> str:
@@ -397,7 +396,8 @@ class DirectiveApplier:
 
     def _apply_stop(self, action: Dict) -> str:
         self.crawler._stop_requested = True
-        return "已请求停止（当前迭代边界生效）"
+        self.crawler._pause_event.set()
+        return "已请求停止"
 
     def _apply_pause(self, action: Dict) -> str:
         self.crawler._pause_event.clear()

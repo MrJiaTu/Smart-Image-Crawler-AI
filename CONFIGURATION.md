@@ -35,7 +35,28 @@ cp config_example.env config.env
 - **LLM API 配置**: 各种语言模型 API 的密钥和参数
 - **系统配置**: 输出目录、下载数量、质量阈值等参数
 
-根据您的需求调整这些配置值。
+#### 下载数量
+
+下载数量须为正整数。程序按以下顺序确定目标。
+
+1. 指定 `--total-images N` 时，使用命令行总量。同一任务续爬时保留该上限，可再次传参覆盖。需求变更后重新计算。
+2. 需求理解报告的 JSON 中有 `requirements.total_images` 时，使用文档总量。前两种方式都将总量作为上限，平均分给各分类。例如总量 5 张、2 个分类时，分别分配 3 张和 2 张。
+3. 文档只提供 `requirements.per_category` 时，每类采用该数量，总目标等于它乘以分类数。
+4. 均未指定时，每类目标取 `IMAGES_PER_CATEGORY` 与 `TOTAL_IMAGES` 除以分类数并向上取整后的较大值。按模板配置，3 个分类各需 150 张，合计 450 张。若要总共收集 300 张，请使用 `--total-images 300`。
+
+`IMAGES_PER_KEYWORD` 限制单个关键词在一批内的下载量，命令行 `--batch-size` 可覆盖此值。分类只差 1 张时，本批最多补 1 张。
+
+#### 低分图片与审核失败
+
+只有有效评分低于 `MIN_QUALITY_SCORE` 的图片才进入低分处理队列。队列达到 `PENDING_REVIEW_FLUSH_THRESHOLD` 或下载循环结束时，程序按下表处理。
+
+| `AUTO_DELETE` | `ENABLE_QUARANTINE` | 文件处理方式 |
+|---|---|---|
+| `false` | `true` | 默认移入 `OUTPUT_DIR/.quarantine/`，可手动找回，隔离图片不计入分类进度 |
+| `false` | `false` | 在网页中勾选并提交后删除。设置 `ENABLE_WEB_UI=false` 时保留原图 |
+| `true` | 任意 | **永久删除**。即使关闭网页或开启隔离，此选项仍生效 |
+
+隔离或删除后，历史评分仍用于关键词统计。`EVAL_MAX_RETRIES=2` 表示视觉模型请求超时或返回无效评分时，最多额外尝试两次。若请求最终失败或返回的评分无效，程序将保留原图，并从关键词评分统计中排除该次审核。
 
 ### 5. 数据存储后端（JSON / SQLite 开关）
 

@@ -6,13 +6,11 @@ Downloads images from Pexels API.
 Supports sliding-window hourly rate limiting and backup-ID filtering.
 """
 
-import os
 import json
 import time
 import logging
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple
 from pathlib import Path
-from datetime import datetime
 from collections import deque
 
 from config import CONFIG, PIXEL_CONFIG
@@ -126,14 +124,14 @@ class PexelsDownloader(BaseDownloader):
                     )
                     while wait_seconds > 0:
                         sleep_time = min(30, wait_seconds)
-                        time.sleep(sleep_time)
+                        self._sleep(sleep_time)
                         wait_seconds -= sleep_time
                         if wait_seconds > 0:
                             logger.info("[Rate Limit] %.0f seconds remaining...",
                                         wait_seconds)
                     logger.info("[Rate Limit] Wait complete, resuming.")
 
-            self._request_times.append(now)
+            self._request_times.append(time.time())
 
     def get_hourly_requests_remaining(self) -> int:
         with self._hourly_limit_lock:
@@ -180,143 +178,17 @@ class PexelsDownloader(BaseDownloader):
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", 60))
             logger.info("Rate limited, waiting %ds to retry...", retry_after)
-            time.sleep(retry_after)
+            self._sleep(retry_after)
             return self.search_photos(query, page, per_page, **kwargs)
 
         resp.raise_for_status()
         return resp.json()
 
     # ------------------------------------------------------------------ #
-    #  Batch download                                                     #
+    #  Search results                                                     #
     # ------------------------------------------------------------------ #
 
-    def download_batch(
-        self, query: str, total_images: int, per_page: int = None,
-        orientation: str = None, size: str = None,
-        use_concurrent: bool = True, category: str = None,
-        global_downloaded_ids: set = None,
-    ) -> Tuple[int, List[str], int, int]:
-        save_dir = self.output_dir / category if category else self.output_dir
-        save_dir.mkdir(parents=True, exist_ok=True)
-
-        self._reset_progress_for_query(query)
-
-        downloaded_ids = set(self.progress["downloaded_ids"])
-        if global_downloaded_ids:
-            downloaded_ids.update(global_downloaded_ids)
-        if self.backup_ids:
-            downloaded_ids.update(self.backup_ids)
-
-        downloaded = 0
-        page = self.progress["page"]
-        downloaded_files: List[str] = []
-        duplicate_count = 0
-        total_searched = 0
-
-        per_page = per_page or self.MAX_PER_PAGE
-
-        remaining = self.get_hourly_requests_remaining()
-        logger.info("[%s] Searching: \"%s\", target: %d",
-                    self.platform_name, query, total_images)
-        logger.info("[%s] Concurrency: %s, per_page: %d, quota: %d/hour",
-                    self.platform_name,
-                    "ON" if use_concurrent else "OFF",
-                    per_page, remaining)
-
-        self._download_count = 0
-
-        if downloaded >= total_images:
-            logger.info("Target already reached (%d/%d)", downloaded, total_images)
-            return downloaded, downloaded_files, 0, 0
-
-        try:
-            while downloaded < total_images:
-                try:
-                    search_kwargs = {}
-                    if orientation:
-                        search_kwargs["orientation"] = orientation
-                    data = self.search_photos(query, page, per_page, **search_kwargs)
-                except RuntimeError as e:
-                    logger.error("Search error: %s", e)
-                    break
-
-                results = data.get("photos", [])
-                total_results = data.get("total_results", 0)
-                per_page_value = data.get("per_page", per_page)
-                total_pages = (
-                    (total_results + per_page_value - 1) // per_page_value
-                    if total_results > 0 else 1
-                )
-
-                if not results:
-                    logger.info("No more search results.")
-                    break
-
-                total_searched += len(results)
-
-                # Filter already-downloaded photos
-                photos_to_download: List[Dict] = []
-                skipped = 0
-                for photo in results:
-                    if downloaded >= total_images:
-                        break
-                    pid = self.get_photo_id(photo)
-                    if pid not in downloaded_ids:
-                        photos_to_download.append(photo)
-                    else:
-                        skipped += 1
-
-                duplicate_count += skipped
-                page_duplicate_rate = skipped / len(results) if results else 0
-
-                if page_duplicate_rate >= 0.8:
-                    logger.info(
-                        "Page %d duplicate rate too high (%.0f%%), skipping keyword.",
-                        page, page_duplicate_rate * 100,
-                    )
-                    break
-
-                if not photos_to_download:
-                    if page == 1:
-                        logger.info("Page 1 all duplicates, skipping keyword.")
-                        break
-                    page += 1
-                    if page > total_pages:
-                        break
-                    continue
-
-                # Download
-                if use_concurrent and len(photos_to_download) > 1:
-                    new_dl, new_files, new_dups = self._run_concurrent_download(
-                        photos_to_download, total_images, save_dir,
-                        downloaded_ids, page,
-                    )
-                else:
-                    new_dl, new_files, new_dups = self._run_serial_download(
-                        photos_to_download, total_images, save_dir,
-                        downloaded_ids, downloaded, size,
-                    )
-
-                downloaded += new_dl
-                downloaded_files.extend(new_files)
-                duplicate_count += new_dups
-
-                self._update_progress(downloaded_ids, downloaded, page)
-
-                page += 1
-                self.progress["page"] = page
-                self._save_progress()
-
-                if page > total_pages:
-                    break
-
-                time.sleep(0.5)
-
-        except KeyboardInterrupt:
-            logger.info("Interrupted (Ctrl+C), progress saved.")
-
-        logger.info("[%s] Done: %d downloaded, %d duplicates",
-                    self.platform_name, downloaded, duplicate_count)
-
-        self._cleanup_progress_on_complete(total_images, downloaded)
-        return downloaded, downloaded_files, duplicate_count, total_searched
+    def _parse_page(self, data: Dict, per_page: int) -> Tuple[List[Dict], int]:
+        total = data.get("total_results", 0)
+        page_size = data.get("per_page") or per_page
+        return data.get("photos", []), max(1, (total + page_size - 1) // page_size)

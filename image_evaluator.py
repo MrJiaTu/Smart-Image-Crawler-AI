@@ -5,14 +5,13 @@ Image Quality Evaluation Module
 Supports vision-model-based image quality assessment and human review workflow.
 """
 
-import os
-import random
 import logging
-from typing import List, Dict, Tuple, Optional, Any
+import random
+from uuid import uuid4
+from typing import List, Dict, Tuple, Optional, Callable
 from pathlib import Path
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from config import CONFIG
 from storage import get_storage
@@ -30,8 +29,57 @@ DEFAULT_REQUIREMENT_CRITERIA = (
     "3) 美观度：视觉吸引力、色彩和谐、艺术性；"
     "4) 实用性：是否可用于商业、设计或展示用途。"
     "综合分低于 MIN_QUALITY_SCORE（config.env，当前 {min_score}）的图片"
-    "判定为低质量，进入人工复核队列。"
+    "判定为低质量，按配置隔离、删除或人工复核。"
 )
+
+
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+_LEGACY_FAILURES = (
+    "Vision evaluation failed", "Evaluation failed", "Cannot parse JSON response",
+    "Basic evaluation (file size heuristic)", "Default evaluation",
+    "Image file does not exist",
+)
+
+
+def is_valid_evaluation(record: Dict) -> bool:
+    """True for a real score, including retained scores of removed images."""
+    if not isinstance(record, dict) or record.get("error"):
+        return False
+    result = record.get("evaluation")
+    if not isinstance(result, dict) or result.get("error"):
+        return False
+    if record.get("status", "ok") != "ok":
+        return False
+    if str(result.get("comments", "")).startswith(_LEGACY_FAILURES):
+        return False
+    score = result.get("overall_score")
+    return type(score) in (int, float) and 0 <= score <= 10
+
+
+def is_pending_low_quality(
+    record: Dict, min_score: float = None, output_dir: Path = None,
+) -> bool:
+    """Only active, unchanged image files under output may enter review."""
+    if not is_valid_evaluation(record) or record.get("disposition"):
+        return False
+    threshold = CONFIG.min_quality_score if min_score is None else min_score
+    if record["evaluation"]["overall_score"] >= threshold:
+        return False
+    try:
+        path = Path(record.get("file_path") or "")
+        if path.suffix.lower() not in _IMAGE_EXTENSIONS or not path.is_file():
+            return False
+        root = Path(output_dir or CONFIG.output_dir).absolute()
+        relative = path.absolute().relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            return False
+        if path.resolve() != root.resolve() / relative:
+            return False
+        stat = path.stat()
+        return (stat.st_size == record.get("file_size", stat.st_size)
+                and stat.st_mtime_ns == record.get("mtime_ns", stat.st_mtime_ns))
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
 
 
 class ImageQualityEvaluator:
@@ -60,8 +108,8 @@ class ImageQualityEvaluator:
         # sample anchors during evaluation
         self.reference_pool = None
 
-        # Concurrency control
-        self._eval_lock = Lock()
+        # Only the controller thread may consume live commands.
+        self.should_stop: Callable[[], bool] = lambda: False
 
     @property
     def evaluator(self) -> Optional[LLMImageEvaluator]:
@@ -150,18 +198,12 @@ class ImageQualityEvaluator:
 
     def get_downloaded_images(self) -> List[Path]:
         """Recursively discover all downloaded image files."""
-        image_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-        images: List[Path] = []
-
-        for fp in self.output_dir.rglob("*"):
-            if (fp.is_file()
-                    and fp.suffix.lower() in image_exts
-                    and not fp.name.endswith(".tmp")
-                    and ".evaluations" not in str(fp)
-                    and ".references" not in str(fp)):
-                images.append(fp)
-
-        return images
+        return [
+            fp for fp in self.output_dir.rglob("*")
+            if fp.suffix.lower() in _IMAGE_EXTENSIONS and fp.is_file()
+            and not fp.is_symlink()
+            and not any(part.startswith(".") for part in fp.relative_to(self.output_dir).parts)
+        ]
 
     # ------------------------------------------------------------------ #
     #  Stratified sampling                                                 #
@@ -246,248 +288,126 @@ class ImageQualityEvaluator:
                 for img_name in imgs:
                     image_to_keyword[img_name] = kw
 
-        max_concurrent = getattr(CONFIG, "eval_max_concurrent", 1)
-        logger.info("Evaluation config: concurrent=%d, images=%d",
-                    max_concurrent, len(sample_images))
+        if not sample_images:
+            return results
 
-        if max_concurrent <= 1:
-            return self._evaluate_sequential(
-                sample_images, image_to_keyword, keyword_to_category
-            )
+        # Probe once for the whole batch instead of per image or per worker.
+        evaluator = self.evaluator
+
+        def evaluate(path):
+            keyword = image_to_keyword.get(path.name, "")
+            category = (keyword_to_category or {}).get(keyword.lower(), "")
+            return self._evaluate_single_image(path, keyword, category, evaluator)
+
+        concurrency = max(1, CONFIG.eval_max_concurrent)
+        if concurrency == 1:
+            for path in sample_images:
+                if self.should_stop():
+                    break
+                results[path.name] = evaluate(path)
         else:
-            return self._evaluate_parallel(
-                sample_images, image_to_keyword, keyword_to_category,
-                max_concurrent,
-            )
+            # A bounded work queue lets stop take effect before the entire
+            # library has been submitted. Finish the in-flight requests only.
+            images = iter(sample_images)
+            pending = {}
+            scheduling = True
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                while scheduling or pending:
+                    if scheduling and self.should_stop():
+                        scheduling = False
+                    while scheduling and len(pending) < concurrency:
+                        path = next(images, None)
+                        if path is None:
+                            scheduling = False
+                            break
+                        pending[pool.submit(evaluate, path)] = path
+                    if pending:
+                        done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            path = pending.pop(future)
+                            results[path.name] = future.result()
 
-    def _evaluate_sequential(
-        self, sample_images: List[Path],
-        image_to_keyword: Dict, keyword_to_category: Dict,
-    ) -> Dict:
-        """Sequential evaluation."""
-        results: Dict = {}
-        for i, image_path in enumerate(sample_images, 1):
-            logger.info("  Evaluating %d/%d: %s",
-                        i, len(sample_images), image_path.name)
-
-            search_kw = image_to_keyword.get(image_path.name, "")
-            category = ""
-            if keyword_to_category and search_kw:
-                category = keyword_to_category.get(search_kw.lower(), "")
-
-            result = self._evaluate_single_image(image_path, search_kw, category)
-            results[image_path.name] = result
-            self.evaluations[image_path.name] = result
-
-        self.save_evaluations()
-        return results
-
-    def _evaluate_parallel(
-        self, sample_images: List[Path],
-        image_to_keyword: Dict, keyword_to_category: Dict,
-        max_concurrent: int,
-    ) -> Dict:
-        """Parallel evaluation using thread pool."""
-        results: Dict = {}
-        total = len(sample_images)
-        completed = 0
-
-        logger.info("Starting parallel evaluation (concurrency: %d)", max_concurrent)
-
-        with ThreadPoolExecutor(max_workers=max_concurrent) as executor:
-            futures = {}
-            for image_path in sample_images:
-                search_kw = image_to_keyword.get(image_path.name, "")
-                category = ""
-                if keyword_to_category and search_kw:
-                    category = keyword_to_category.get(search_kw.lower(), "")
-
-                future = executor.submit(
-                    self._evaluate_single_image,
-                    image_path, search_kw, category,
-                )
-                futures[future] = image_path
-
-            for future in as_completed(futures):
-                image_path = futures[future]
-                completed += 1
-
-                try:
-                    result = future.result()
-                    results[image_path.name] = result
-                    with self._eval_lock:
-                        self.evaluations[image_path.name] = result
-                    score = result.get("evaluation", {}).get("overall_score", 0)
-                    logger.info("  [%d/%d] %s - score: %.1f",
-                                completed, total, image_path.name, score)
-                except Exception as e:
-                    logger.error("  [%d/%d] %s - error: %s",
-                                 completed, total, image_path.name, e)
-                    results[image_path.name] = {
-                        "evaluation": {
-                            "overall_score": 0,
-                            "comments": f"Evaluation failed: {e}",
-                        },
-                        "evaluated_at": datetime.now().isoformat(),
-                        "error": str(e),
-                    }
-
-        with self._eval_lock:
+        if results:
+            self.evaluations.update(results)
             self.save_evaluations()
-
         return results
 
     def _evaluate_single_image(
         self, image_path: Path,
         search_keyword: str = "", category: str = "",
+        evaluator: Optional[LLMImageEvaluator] = None,
     ) -> Dict:
         """Evaluate a single image (thread-safe)."""
-        try:
-            if self.evaluator:
-                # Human-approved references serve as positive-sample anchors;
-                # never use the image under evaluation as its own anchor
-                reference_images = None
-                if self.reference_pool is not None:
-                    reference_images = [
-                        p for p in self.reference_pool.get_reference_paths()
-                        if p.stem != image_path.stem
-                    ] or None
-
-                evaluation = self.evaluator.evaluate_image(
-                    str(image_path),
-                    search_keyword=search_keyword,
-                    category=category,
-                    criteria=self.requirement_criteria or None,
-                    reference_images=reference_images,
-                )
-            else:
-                evaluation = self._basic_evaluation(image_path)
-
-            return {
-                "evaluation": evaluation,
-                "evaluated_at": datetime.now().isoformat(),
-                "file_size": image_path.stat().st_size,
-                "file_path": str(image_path),
-                "search_keyword": search_keyword,
-                "category": category,
-            }
-        except Exception as e:
-            return {
-                "evaluation": {
-                    "overall_score": 0,
-                    "comments": f"Evaluation failed: {e}",
-                },
-                "evaluated_at": datetime.now().isoformat(),
-                "error": str(e),
-            }
-
-    def _basic_evaluation(self, image_path: Path) -> Dict:
-        """Heuristic evaluation based on file size only."""
-        file_size = image_path.stat().st_size
-        if file_size > 5 * 1024 * 1024:
-            tech = 8.0
-        elif file_size > 1 * 1024 * 1024:
-            tech = 6.0
-        elif file_size > 100 * 1024:
-            tech = 4.0
-        else:
-            tech = 2.0
-
-        return {
-            "technical_score": tech,
-            "relevance_score": 5.0,
-            "aesthetic_score": 5.0,
-            "utility_score": 5.0,
-            "overall_score": tech * 0.4 + 5.0 * 0.6,
-            "comments": "Basic evaluation (file size heuristic)",
+        record = {
+            "file_path": str(image_path),
+            "search_keyword": search_keyword,
+            "category": category,
+            "evaluated_at": datetime.now().isoformat(),
         }
+        try:
+            evaluator = evaluator or self._evaluator
+            if evaluator is None:
+                raise RuntimeError("No vision model available")
+            stat = image_path.stat()
+            references = []
+            if self.reference_pool is not None:
+                references = [
+                    p for p in self.reference_pool.get_reference_paths()
+                    if p.stem != image_path.stem
+                ]
+            result = evaluator.evaluate_image(
+                str(image_path),
+                search_keyword=search_keyword,
+                category=category,
+                criteria=self.requirement_criteria or None,
+                reference_images=references or None,
+            )
+            if not is_valid_evaluation({"evaluation": result}):
+                raise ValueError("Invalid or missing vision score")
+            record.update(status="ok", evaluation=result, file_size=stat.st_size,
+                          mtime_ns=stat.st_mtime_ns)
+        except Exception as exc:
+            logger.warning("Evaluation failed for %s: %s", image_path.name, exc)
+            record.update(status="failed", evaluation={}, error=str(exc) or type(exc).__name__)
+        return record
 
     # ------------------------------------------------------------------ #
     #  Low-quality image management                                        #
     # ------------------------------------------------------------------ #
 
     def get_low_quality_images_count(self, min_score: float = None) -> int:
-        """Count evaluated low-quality images whose file still exists.
-
-        Backed by the persisted evaluation ledger, so the count survives
-        restarts (unlike the in-memory pending review queue). Entries
-        whose file is already gone are excluded so externally deleted
-        images cannot trigger pointless flush cycles.
-        """
-        if min_score is None:
-            min_score = CONFIG.min_quality_score
-        count = 0
-        for data in self.evaluations.values():
-            score = data.get("evaluation", {}).get("overall_score", 0)
-            if score >= min_score:
-                continue
-            file_path = data.get("file_path", "")
-            if file_path and os.path.exists(file_path):
-                count += 1
-        return count
+        """Count only actionable low scores, including those from earlier runs."""
+        return sum(
+            is_pending_low_quality(data, min_score, self.output_dir)
+            for data in self.evaluations.values()
+        )
 
     def get_low_quality_images(
         self, min_score: float = None, max_count: int = 20,
     ) -> List[Dict]:
-        """Return low-quality images sorted by score (ascending)."""
-        if min_score is None:
-            min_score = CONFIG.min_quality_score
-
-        low_quality: List[Dict] = []
+        """Return active low-quality images sorted by score (ascending)."""
+        low_quality = []
         for filename, data in self.evaluations.items():
-            evaluation = data.get("evaluation", {})
-            score = evaluation.get("overall_score", 0)
-            if score < min_score:
-                low_quality.append({
-                    "filename": filename,
-                    "score": score,
-                    "relevance_score": evaluation.get("relevance_score", 0),
-                    "image_content": evaluation.get("image_content", ""),
-                    "comments": evaluation.get("comments", ""),
-                    "file_path": data.get("file_path", ""),
-                    "search_keyword": data.get("search_keyword", ""),
-                })
-
+            if not is_pending_low_quality(data, min_score, self.output_dir):
+                continue
+            evaluation = data["evaluation"]
+            low_quality.append({
+                "filename": filename,
+                "score": evaluation["overall_score"],
+                "relevance_score": evaluation.get("relevance_score", 0),
+                "image_content": evaluation.get("image_content", ""),
+                "comments": evaluation.get("comments", ""),
+                "file_path": data["file_path"],
+                "search_keyword": data.get("search_keyword", ""),
+            })
         low_quality.sort(key=lambda x: x["score"])
         return low_quality[:max_count]
 
     def auto_delete_low_quality_images(self, auto_delete_threshold: float = None):
-        """
-        Automatically delete images that are below the quality threshold.
-        
-        Args:
-            auto_delete_threshold: Threshold below which images are automatically deleted.
-                                   If None, uses CONFIG.min_quality_score.
-                                   
-        Returns:
-            (deleted_count, error_list)
-        """
-        if auto_delete_threshold is None:
-            auto_delete_threshold = CONFIG.min_quality_score
-        
-        to_delete: List[Dict] = []
-        for filename, data in self.evaluations.items():
-            evaluation = data.get("evaluation", {})
-            score = evaluation.get("overall_score", 0)
-            # Automatically delete images with scores below the threshold
-            if score < auto_delete_threshold:
-                to_delete.append({
-                    "filename": filename,
-                    "score": score,
-                    "relevance_score": evaluation.get("relevance_score", 0),
-                    "image_content": evaluation.get("image_content", ""),
-                    "comments": evaluation.get("comments", ""),
-                    "file_path": data.get("file_path", ""),
-                    "search_keyword": data.get("search_keyword", ""),
-                })
-        
-        if not to_delete:
-            logger.info("No images below threshold to auto-delete.")
+        """Permanently delete only when the user explicitly enabled this policy."""
+        if not CONFIG.auto_delete:
             return 0, []
-        
-        logger.info("Auto-deleting %d images below threshold %.1f", 
-                    len(to_delete), auto_delete_threshold)
-        return self._execute_batch_delete(to_delete)
+        return self._process_low_quality(delete=True, threshold=auto_delete_threshold)
 
     def add_to_pending_review(self, image_path: str, reason: str = ""):
         """Add image to pending review queue."""
@@ -502,81 +422,66 @@ class ImageQualityEvaluator:
     def batch_review_low_quality(
         self, max_review_count: int = 20, web_port: int = None,
     ):
-        """
-        Batch review low-quality images via the web UI (non-blocking).
-
-        No blocking CLI fallback: the project runs as a resident service with
-        the live console, and a blocking input() would freeze the download
-        loop. When the web UI is unavailable, images stay on disk for later
-        manual handling.
-
-        Returns:
-            (deleted_count, error_list)
-        """
-        if web_port is None:
-            # Avoid colliding with the resident live console port
-            web_port = CONFIG.live_console_port + 1
-        # First, auto-delete images that are well below the threshold
-        auto_deleted, auto_errors = self.auto_delete_low_quality_images()
-
-        # Then, get remaining low-quality images for review
-        low_quality = self.get_low_quality_images(max_count=max_review_count)
-        if not low_quality:
-            logger.info("No low-quality images to review after auto-deletion.")
-            return auto_deleted, auto_errors
-
+        """Apply the configured policy and return (removed from library, errors)."""
+        if CONFIG.auto_delete:
+            return self.auto_delete_low_quality_images()
+        if CONFIG.enable_quarantine:
+            return self._process_low_quality(delete=False)
         if not CONFIG.enable_web_ui:
-            logger.info("Web UI disabled (ENABLE_WEB_UI=false), skipping "
-                        "web review (images kept on disk for manual review)")
-            return auto_deleted, auto_errors
-
-        try:
-            from web_reviewer import review_images_web
-            web_deleted, web_errors = review_images_web(
-                self, low_quality, port=web_port,
-            )
-            return auto_deleted + web_deleted, auto_errors + web_errors
-        except ImportError:
-            logger.warning("Flask not installed, skipping web review "
-                           "(images kept on disk for manual review)")
-        except Exception as e:
-            logger.warning("Web review failed: %s, skipping review "
-                           "(images kept on disk for manual review)", e)
-
-        return auto_deleted, auto_errors
-
-    def _execute_batch_delete(
-        self, to_delete: List[Dict],
-    ) -> Tuple[int, List[str]]:
-        """Execute batch file deletion."""
-        if not to_delete:
-            logger.info("No images to delete.")
             return 0, []
 
-        logger.info("Deleting %d images...", len(to_delete))
+        low_quality = self.get_low_quality_images(max_count=max_review_count)
+        if not low_quality:
+            return 0, []
+        from web_reviewer import review_images_web
+        return review_images_web(
+            self, low_quality, port=web_port or CONFIG.live_console_port + 1,
+        )
 
-        deleted = 0
-        errors: List[str] = []
+    def _quarantine(self, path: Path) -> Path:
+        """Keep the category structure and never replace an earlier copy."""
+        root = self.output_dir.absolute()
+        target = root / ".quarantine" / path.absolute().relative_to(root)
+        if target.parent.resolve() != root.resolve() / target.parent.relative_to(root):
+            raise ValueError("Refusing symlink in quarantine directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            target = target.with_name(f"{target.stem}-{uuid4().hex}{target.suffix}")
+        path.rename(target)
+        return target
 
-        for img in to_delete:
-            file_path = img["file_path"]
+    def _process_low_quality(
+        self, delete: bool, threshold: float = None, decisions: Dict[str, bool] = None,
+    ) -> Tuple[int, List[str]]:
+        """Retain scores independently of quarantine, deletion and human decisions."""
+        removed = 0
+        errors = []
+        for filename, data in self.evaluations.items():
+            if decisions is not None and filename not in decisions:
+                continue
+            if not is_pending_low_quality(data, threshold, self.output_dir):
+                continue
+            path = Path(data["file_path"])
+            if filename != path.name:
+                errors.append(f"Evaluation filename mismatch: {filename}")
+                continue
             try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    deleted += 1
-                    if img["filename"] in self.evaluations:
-                        del self.evaluations[img["filename"]]
-                        get_storage().delete_evaluation(img["filename"])
-                    logger.info("  Deleted: %s", img["filename"])
+                if decisions is not None and not decisions[filename]:
+                    data["disposition"] = "kept"
+                    continue
+                if delete:
+                    path.unlink()
+                    data["disposition"] = "deleted"
                 else:
-                    errors.append(f"File not found: {file_path}")
-            except Exception as e:
-                errors.append(f"Delete failed {file_path}: {e}")
+                    data["quarantine_path"] = str(self._quarantine(path))
+                    data["disposition"] = "quarantined"
+                removed += 1
+            except (OSError, ValueError) as exc:
+                errors.append(f"Could not process {filename}: {exc}")
 
-        self.save_evaluations()
-        logger.info("Deletion complete: %d success, %d failed",
-                    deleted, len(errors))
-        return deleted, errors
+        if removed or decisions:
+            self.save_evaluations()
+        return removed, errors
 
     def mark_for_deletion(self, image_path: str, reason: str = ""):
         """Mark an image for deferred deletion."""
@@ -589,27 +494,14 @@ class ImageQualityEvaluator:
             self.save_deleted_images()
 
     def delete_marked_images(self) -> Tuple[int, List[str]]:
-        """Delete all previously marked images."""
-        deleted = 0
-        errors: List[str] = []
-
-        for item in self.deleted_images[:]:
-            image_path = item["path"]
-            try:
-                if os.path.exists(image_path):
-                    os.remove(image_path)
-                    deleted += 1
-                    self.deleted_images.remove(item)
-                    filename = os.path.basename(image_path)
-                    if filename in self.evaluations:
-                        del self.evaluations[filename]
-                        get_storage().delete_evaluation(filename)
-                else:
-                    self.deleted_images.remove(item)
-            except Exception as e:
-                errors.append(f"Delete failed {image_path}: {e}")
-
+        """Apply the same safety checks to legacy deferred deletion requests."""
+        if not CONFIG.auto_delete:
+            return 0, []
+        decisions = {
+            Path(item["path"]).name: True for item in self.deleted_images
+            if self.evaluations.get(Path(item["path"]).name, {}).get("file_path") == item["path"]
+        }
+        removed, errors = self._process_low_quality(delete=True, decisions=decisions)
+        self.deleted_images = [item for item in self.deleted_images if Path(item["path"]).exists()]
         self.save_deleted_images()
-        self.save_evaluations()
-        return deleted, errors
-
+        return removed, errors

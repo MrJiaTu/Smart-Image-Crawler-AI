@@ -136,7 +136,7 @@ class MultiPlatformDownloader:
         for file_path in output_path.rglob('*'):
             if (file_path.is_file()
                     and file_path.suffix.lower() in image_exts
-                    and '.evaluations' not in str(file_path)
+                    and not any(part.startswith(".") for part in file_path.relative_to(output_path).parts)
                     and not file_path.name.endswith('.tmp')):
                 total += 1
 

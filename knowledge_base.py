@@ -9,7 +9,7 @@ and memory base for optimising future keyword expansion and image search.
 import uuid
 import logging
 from contextlib import contextmanager
-from typing import List, Dict, Optional, Set, Any
+from typing import List, Dict
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict, field
@@ -35,6 +35,7 @@ class KeywordRecord:
     last_used: str = ""
     usage_count: int = 0
     effectiveness: str = "unknown"  # good / poor / unknown
+    manually_marked: bool = False
     tags: List[str] = field(default_factory=list)
     notes: str = ""
 
@@ -184,10 +185,12 @@ class KnowledgeBase:
         if record.total_images > 0:
             record.success_rate = record.downloaded_images / record.total_images
 
-        if record.average_score > 0:
+        if not record.manually_marked:
+            # A legacy fallback may have marked this keyword poor. Clear
+            # automatic marks when recomputation finds no genuine scores.
             record.effectiveness = (
-                "good" if record.average_score >= CONFIG.min_quality_score
-                else "poor"
+                "unknown" if not record.evaluated_images else
+                "good" if record.average_score >= CONFIG.min_quality_score else "poor"
             )
 
         self._mark_keywords_dirty()
@@ -210,6 +213,7 @@ class KnowledgeBase:
         if key not in self.keywords:
             self.keywords[key] = KeywordRecord(keyword=keyword)
         self.keywords[key].effectiveness = effectiveness
+        self.keywords[key].manually_marked = True
         self.keywords[key].last_used = datetime.now().isoformat()
         self._mark_keywords_dirty()
 

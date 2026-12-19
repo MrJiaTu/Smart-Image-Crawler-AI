@@ -183,8 +183,8 @@ DEFAULT_PROMPTS: Dict[str, Dict[str, str]] = {
             '    "Nature_Photography": ["nature", "wildlife", "plants", "animals", "natural"]\n'
             "  },\n"
             '  "requirements": {\n'
-            '    "total_images": 100000,\n'
-            '    "per_category": 25000,\n'
+            '    "total_images": null,\n'
+            '    "per_category": null,\n'
             '    "min_resolution": "1920x1080"\n'
             "  },\n"
             '  "requirement_description": "natural-language description of the core image requirements, usable directly as the image review standard"\n'
@@ -197,7 +197,7 @@ DEFAULT_PROMPTS: Dict[str, Dict[str, str]] = {
             "- Each keyword should be specific and clear\n"
             "- Generate 5-10 keywords per category\n"
             "- Keywords should be diverse, covering different angles\n"
-            "- Extract quantity requirements into the 'requirements' field\n"
+            "- Only extract explicit positive integer counts into 'requirements'. Use null for missing counts and never guess\n"
             "- requirement_description MUST be a complete natural-language description: per category, summarise subjects, scene, "
             "people position relations, subject prominence, style and other core requirements, plus global constraints "
             "(e.g. resolution); it is used directly as the review standard for downloaded images, "
@@ -246,8 +246,7 @@ DEFAULT_PROMPTS: Dict[str, Dict[str, str]] = {
             "1. Search keywords MUST be English (image platforms are English).\n"
             "2. For update_criteria, rewrite the FULL criteria text by merging "
             "the user's change into the current criteria.\n"
-            "3. If the instruction matches no action type, use update_criteria "
-            "to append it to the criteria.\n"
+            "3. If the instruction matches no action type, return an empty actions list.\n"
             "4. Requests like 全部审核/全量审核/审核所有图片 map to "
             'set_review_scope scope="all"; 恢复抽样/按占比审核 maps to '
             'scope="sample".\n'

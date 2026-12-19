@@ -8,8 +8,6 @@ Uses sub-modules for separation of concerns.
 """
 
 import os
-import sys
-import time
 import hashlib
 import traceback
 import logging
@@ -20,11 +18,10 @@ import threading
 from threading import Lock, Event
 
 from config import CONFIG, UNSPLASH_CONFIG, PIXEL_CONFIG, LLM_CONFIG, get_enabled_platforms
-from document_parser import DocumentParser, get_initial_keywords
-from llm_client import LLMClientFactory, KeywordExpander
+from document_parser import DocumentParser
 from platform_downloaders import MultiPlatformDownloader, PlatformDownloaderFactory
 from image_evaluator import (
-    ImageQualityEvaluator,
+    ImageQualityEvaluator, is_valid_evaluation, is_pending_low_quality,
     DEFAULT_REQUIREMENT_CRITERIA,
 )
 from knowledge_base import KnowledgeBase, MemoryBase
@@ -42,7 +39,7 @@ from review_orchestrator import ReviewOrchestrator
 
 # Live human-in-the-loop channel
 from live_channel import LiveChannel
-from live_directive import parse_directive, DirectiveApplier
+from live_directive import control_action, parse_directive, DirectiveApplier
 from live_console import LiveConsole, FLASK_AVAILABLE
 from reference_pool import ReferencePool
 
@@ -59,6 +56,7 @@ class SmartImageCrawler:
         Args:
             config_overrides: Optional dict to override default config values.
         """
+        self._cli_total = (config_overrides or {}).get("total_images")
         if config_overrides:
             self._apply_config_overrides(config_overrides)
 
@@ -82,6 +80,7 @@ class SmartImageCrawler:
 
         # Sub-modules
         self.progress_manager = ProgressManager(CONFIG.output_dir)
+        self.progress_manager.total_override = self._cli_total
         self.keyword_manager = KeywordManager(self.feedback_loop)
         self.review_orchestrator = ReviewOrchestrator(self.evaluator)
 
@@ -99,6 +98,7 @@ class SmartImageCrawler:
         # Live channel: resident console + instruction inbox
         self.live_channel = LiveChannel(CONFIG.knowledge_base_dir)
         self.directive_applier = DirectiveApplier(self)
+        self.evaluator.should_stop = self._download_should_stop
         self.live_console = None
         if CONFIG.enable_web_ui and CONFIG.enable_live_console \
                 and FLASK_AVAILABLE:
@@ -107,8 +107,10 @@ class SmartImageCrawler:
                     self.live_channel, lambda: self,
                     port=CONFIG.live_console_port,
                 )
-                self.live_console.start()
+                if not self.live_console.start():
+                    self.live_console = None
             except Exception as e:
+                self.live_console = None
                 logger.warning("Live console unavailable: %s", e)
         elif CONFIG.enable_live_console and not FLASK_AVAILABLE:
             logger.warning("Live console disabled: Flask not installed")
@@ -121,7 +123,7 @@ class SmartImageCrawler:
         logger.info("=" * 60)
         logger.info("Output dir: %s", CONFIG.output_dir)
         logger.info("Docs dir: %s", CONFIG.docs_dir)
-        logger.info("Target: %d total / %d per category",
+        logger.info("Configured defaults: %d total / %d per category",
                     CONFIG.total_images, CONFIG.images_per_category)
         logger.info("Platforms: %s",
                     PlatformDownloaderFactory.get_available_platforms())
@@ -178,43 +180,49 @@ class SmartImageCrawler:
     # ------------------------------------------------------------------ #
 
     def _compute_docs_fingerprint(self) -> str:
-        """Hash the docs directory listing (name, size, mtime).
-
-        Any added/removed/edited requirement document changes the
-        fingerprint, which marks the saved progress as stale.
-        """
-        docs_dir = Path(CONFIG.docs_dir)
-        entries = []
-        if docs_dir.exists():
-            for fp in sorted(docs_dir.rglob("*")):
-                if not fp.is_file() or fp.name.startswith("."):
-                    continue
-                st = fp.stat()
-                entries.append((fp.name, st.st_size, int(st.st_mtime)))
-        raw = "|".join(f"{n}:{s}:{m}" for n, s, m in entries)
-        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+        """Identify the parser's inputs by filename and content."""
+        parser = self.document_parser
+        docs_dir = parser.docs_dir
+        files = sorted(p for p in docs_dir.glob("*") if p.is_file())
+        docx = {p.stem for p in files if p.suffix.lower() == ".docx"}
+        supported = parser.supported_extensions | parser.supported_image_extensions
+        digest = hashlib.sha256()
+        for path in files:
+            suffix = path.suffix.lower()
+            if suffix not in supported or path.name.startswith("."):
+                continue
+            # The parser extracts these from the already fingerprinted DOCX
+            # after the input snapshot has been taken.
+            stem, _, index = path.stem.rpartition("_img_")
+            if (suffix in parser.supported_image_extensions
+                    and stem in docx and index.isdecimal()):
+                continue
+            if path.match("requirement_understanding_????????_??????.txt"):
+                continue
+            digest.update(os.fsencode(path.name) + b"\0")
+            with path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+        return "v2:" + digest.hexdigest()
 
     def _detect_requirement_change(self) -> bool:
-        """Detect whether the requirement docs changed after the last save.
-
-        Primary check: the docs fingerprint recorded in the progress file.
-        Backward-compatible fallback for old progress files without a
-        fingerprint: compare the persisted review criteria against the
-        current docs fingerprint.
-        """
-        current_fp = self._compute_docs_fingerprint()
+        """Compare the current input with the version this task parsed."""
         saved_fp = self.progress_manager.requirement_fingerprint
-        if saved_fp:
-            return current_fp != saved_fp
-        # Legacy/migrated progress without a fingerprint: the docs state at
-        # save time cannot be verified, so force a clean re-parse instead of
-        # resuming potentially stale task state (the fresh run records the
-        # fingerprint, making later resumes work normally)
-        logger.info(
-            "No requirement fingerprint in saved progress; forcing clean "
-            "re-parse of the requirement docs"
-        )
-        return True
+        if not saved_fp:
+            logger.info("No requirement fingerprint in saved progress; re-parsing")
+            return True
+        current_fp = self._compute_docs_fingerprint()
+        if len(saved_fp) == 32:
+            # Upgrade a v1 checkpoint only if its original metadata matches.
+            entries = []
+            for path in sorted(self.document_parser.docs_dir.rglob("*")):
+                if path.is_file() and not path.name.startswith("."):
+                    st = path.stat()
+                    entries.append(f"{path.name}:{st.st_size}:{int(st.st_mtime)}")
+            legacy = hashlib.md5("|".join(entries).encode()).hexdigest()
+            if legacy == saved_fp:
+                self.progress_manager.requirement_fingerprint = current_fp
+                return False
+        return current_fp != saved_fp
 
     def _invalidate_stale_task_state(self):
         """Drop task state of the previous requirement before re-parsing.
@@ -226,18 +234,25 @@ class SmartImageCrawler:
         """
         pm = self.progress_manager
         pm.categories = {}
+        pm.keyword_mapping = {}
+        pm.effectiveness_history = []
+        pm._current_keywords = []
+        pm._is_resumed = False
         pm.keyword_to_category = {}
         pm.category_download_counts = {}
         pm.used_keywords = []
         pm.keyword_duplicate_rates = {}
         pm.target_overrides = {}
+        pm.document_targets = {}
         pm.paused_categories = set()
         pm.paused_review_categories = set()
         pm.requirement_criteria = ""
+        pm.requirement_fingerprint = ""
         pm.current_iteration = 0
 
         self.current_iteration = 0
         self.categories = {}
+        self.keyword_mapping = {}
         self._current_keywords = []
         self._is_resumed = False
         self.effectiveness_history = []
@@ -256,62 +271,48 @@ class SmartImageCrawler:
     #  Main entry points                                                   #
     # ------------------------------------------------------------------ #
 
-    def run(self):
+    def run(self) -> bool:
         """Run the complete smart crawling workflow."""
         logger.info("=" * 60)
         logger.info("Starting smart image crawling workflow")
         logger.info("=" * 60)
 
+        started = False
         try:
-            if self._load_progress() and self._current_keywords:
-                if self._detect_requirement_change():
-                    logger.info(
-                        "Requirement docs changed since last task: forcing "
-                        "clean re-parse (downloaded-ID ledger preserved "
-                        "for deduplication)"
-                    )
-                    # Keep the merged historical ID set: _parse_documents
-                    # re-scans the disk and would otherwise drop history-only
-                    # IDs (files deleted but downloaded before), causing
-                    # duplicate downloads
-                    previous_ids = self.global_downloaded_ids
-                    self._invalidate_stale_task_state()
-                    initial_keywords = self._parse_documents()
-                    self.global_downloaded_ids |= previous_ids
-                    self.id_collector.add_ids(list(previous_ids))
-                else:
-                    logger.info("Resuming from saved progress...")
-                    initial_keywords = self._current_keywords
+            if (self._load_progress() and self._current_keywords
+                    and not self._detect_requirement_change()):
+                logger.info("Resuming from saved progress...")
+                initial_keywords = self._current_keywords
             else:
                 initial_keywords = self._parse_documents()
 
+            if self._stop_requested:
+                return True
             if not initial_keywords:
-                logger.error("No keywords found, check docs directory.")
-                return
+                logger.error("No usable task. Check the documents and parser configuration.")
+                return False
+            if self._should_continue_by_category()[0] and not get_enabled_platforms():
+                logger.error("No enabled download platform has a configured API key.")
+                return False
 
+            started = True
             self._run_iteration_loop(initial_keywords)
             self._generate_final_report()
-            self._save_progress()
-            logger.info("Progress saved, can resume next run.")
-
+            return True
         except KeyboardInterrupt:
-            logger.info("User interrupted, saving progress...")
-            self._save_progress()
-            logger.info("Progress saved.")
+            logger.info("User interrupted")
+            return False
+        except Exception:
+            logger.exception("Unexpected error during crawling")
+            return False
+        finally:
+            if started:
+                self._save_progress()
+                logger.info("Progress saved, can resume next run.")
 
-        except Exception as e:
-            logger.error("Unexpected error: %s", e)
-            logger.debug(traceback.format_exc())
-            self._save_progress()
-
-    def resume(self):
+    def resume(self) -> bool:
         """Resume a previously saved crawling task."""
-        logger.info("Attempting to resume previous task...")
-        if self._load_progress():
-            self.run()
-        else:
-            logger.info("No saved task found, starting fresh.")
-            self.run()
+        return self.run()
 
     # ------------------------------------------------------------------ #
     #  Document parsing                                                    #
@@ -321,15 +322,12 @@ class SmartImageCrawler:
         """Parse documents to extract initial keywords."""
         logger.info("[Step 1] Parsing documents for initial keywords...")
 
-        # New task starts: reset the knowledge base and memory base to avoid
-        # leftover keyword effectiveness records / patterns from the previous
-        # task being injected into this task's keyword expansion context
-        self.knowledge_base.reset()
-        self.memory_base.reset()
-
         try:
+            fingerprint = self._compute_docs_fingerprint()
             parsed_data = self.document_parser.parse_all_documents()
             reviewed_data = self._human_review_understanding()
+            if self._stop_requested:
+                return []
             if reviewed_data is not None:
                 parsed_data = reviewed_data
                 logger.info("Using human-corrected understanding result")
@@ -363,19 +361,38 @@ class SmartImageCrawler:
                     )
                     logger.info("Using human-edited review criteria")
 
-            # Use the requirement understanding as the image review standard;
-            # evaluation judges images against it
+            categories = parsed_data.get("categories")
+            if not isinstance(categories, dict) or not categories:
+                raise ValueError("No categories found in the requirement document")
+            for name, terms in categories.items():
+                if (not isinstance(name, str) or not name.strip() or name.startswith(".")
+                        or "/" in name or "\\" in name or not isinstance(terms, list)
+                        or not terms or any(not isinstance(k, str) or not k.strip() for k in terms)):
+                    raise ValueError(f"Invalid category or keywords: {name!r}")
+            initial_keywords = self.document_parser.generate_initial_keywords(parsed_data)
+            requirements = parsed_data.get("requirements") or {}
+            targets = {}
+            for key in ("total_images", "per_category"):
+                count = requirements.get(key)
+                if count is None:
+                    continue
+                if isinstance(count, str) and count.strip().isdecimal():
+                    count = int(count)
+                if type(count) is not int or count <= 0:
+                    raise ValueError(f"requirements.{key} must be a positive integer")
+                targets[key] = count
+
+            # Commit the new task only after successful parsing and review.
+            self._invalidate_stale_task_state()
+            self.knowledge_base.reset()
+            self.memory_base.reset()
+            self.progress_manager.document_targets = targets
+            self.progress_manager.total_override = self._cli_total
+            self.progress_manager.requirement_fingerprint = fingerprint
             self.evaluator.set_requirement_criteria(
                 self.document_parser.last_requirement_description
             )
-            if self.evaluator.requirement_criteria:
-                logger.info("Review criteria set from requirement understanding")
-
-            initial_keywords = self.document_parser.generate_initial_keywords(
-                parsed_data
-            )
-
-            self.categories = parsed_data.get("categories", {})
+            self.categories = categories
             self.keyword_manager.set_categories(self.categories)
             # The freshly parsed document is authoritative: leftover folders
             # of earlier tasks must not be turned into extra categories
@@ -445,7 +462,15 @@ class SmartImageCrawler:
             target=self._terminal_review_reader,
             daemon=True, name="UnderstandingReviewTerminal",
         ).start()
-        self._understanding_review["event"].wait()
+        while not self._understanding_review["event"].wait(timeout=0.25):
+            # Only stop can bypass the initial review. Keep other commands
+            # queued until the new task has been validated and installed.
+            if self.live_channel.wakeup.is_set() and self.live_channel.drain_pending(
+                lambda text: control_action(text) == "stop"
+            ):
+                self._stop_requested = True
+                self._understanding_review["status"] = "cancelled"
+                return None
         decision = self._understanding_review["decision"] or {"action": "skip"}
         self._understanding_review["status"] = "done"
         logger.info("Review decision received via %s: %s",
@@ -458,56 +483,17 @@ class SmartImageCrawler:
         # Report content submitted from the page: persist it first, then share
         # the same parsing flow as the terminal path
         content = decision.get("content")
+        path = Path(report_path)
         if content:
-            try:
-                Path(report_path).write_text(content, encoding="utf-8")
-            except OSError as e:
-                logger.error("Failed to save web-edited report: %s", e)
-                return None
+            path.write_text(content, encoding="utf-8")
 
-        # Option 1: rewrite the "human requirement understanding" -> re-parse with the new requirement
-        try:
-            human_text = self.document_parser.extract_human_understanding(
-                Path(report_path)
-            )
-        except Exception as e:
-            logger.warning("Failed to read human understanding section: %s", e)
-            human_text = None
+        # An explicit edit is authoritative. Parsing errors must propagate
+        # to the task boundary rather than silently launching the old plan.
+        human_text = self.document_parser.extract_human_understanding(path)
         if human_text:
-            logger.info("Human understanding edited, re-parsing requirements...")
-            try:
-                re_parsed = self.document_parser.reparse_from_human_understanding(
-                    human_text
-                )
-                logger.info(
-                    "Re-parsed from human understanding: %d keywords, %d categories",
-                    len(re_parsed.get("keywords", [])),
-                    len(re_parsed.get("categories", {})),
-                )
-                return re_parsed
-            except Exception as e:
-                logger.warning(
-                    "Re-parse from human understanding failed, "
-                    "falling back to JSON edit: %s", e,
-                )
-
-        # Option 2: edit the JSON result directly
-        try:
-            edited = self.document_parser.load_edited_understanding(
-                Path(report_path)
-            )
-            logger.info(
-                "Reviewed understanding: %d keywords, %d categories",
-                len(edited.get("keywords", [])),
-                len(edited.get("categories", {})),
-            )
-            return edited
-        except Exception as e:
-            logger.warning(
-                "Failed to load edited report, falling back to original "
-                "LLM result: %s", e,
-            )
-            return None
+            logger.info("Re-parsing human-edited requirements...")
+            return self.document_parser.reparse_from_human_understanding(human_text)
+        return self.document_parser.load_edited_understanding(path)
 
     def _terminal_review_reader(self):
         """Terminal review channel: Enter adopts the file content; 'skip' uses the original LLM result."""
@@ -516,7 +502,7 @@ class SmartImageCrawler:
                 "审核完成后按回车采用文件中的结果；"
                 "输入 'skip' 直接使用 LLM 原始结果: "
             ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, OSError, KeyboardInterrupt):
             # Non-interactive terminal: hand over to the web console when it
             # is available; otherwise we cannot wait forever, so default to
             # the original LLM result
@@ -563,11 +549,8 @@ class SmartImageCrawler:
         """Scan existing directories to collect downloaded image IDs."""
         logger.info("Scanning existing image directories...")
 
-        self.id_collector.scan_all(force=True)
-        self.global_downloaded_ids = self.id_collector.get_global_ids()
-        self.category_downloaded_ids = self.id_collector.get_all_category_ids()
+        self._recalibrate_counts_after_deletion()
         self.category_progress.update_from_scan()
-        self.progress_manager.update_from_id_collector(self.id_collector)
 
         total_existing = sum(
             d.get("total", 0)
@@ -690,77 +673,37 @@ class SmartImageCrawler:
         if not existing_dirs:
             return
 
-        renamed: Dict[str, str] = {}
-        for category in list(self.categories.keys()):
-            cat_lower = category.lower()
-
-            # Exact match
-            if cat_lower in existing_dirs:
-                if category != existing_dirs[cat_lower]:
-                    renamed[category] = existing_dirs[cat_lower]
+        # A category and a keyword may be substrings of another category
+        # (e.g. 猫 and 熊猫). Only reconcile a difference in letter case.
+        pm = self.progress_manager
+        for old_name in list(self.categories):
+            new_name = existing_dirs.get(old_name.lower())
+            if not new_name or new_name in self.categories:
                 continue
-
-            # Substring match
-            if category not in renamed:
-                for dir_lower, dir_name in existing_dirs.items():
-                    if cat_lower in dir_lower or dir_lower in cat_lower:
-                        if category != dir_name:
-                            renamed[category] = dir_name
-                        break
-
-            # Keyword-based match
-            if category not in renamed:
-                cat_keywords = self.categories.get(category, [])
-                for kw in cat_keywords:
-                    kw_lower = kw.lower()
-                    for dir_lower, dir_name in existing_dirs.items():
-                        if kw_lower in dir_lower or dir_lower in kw_lower:
-                            if category != dir_name:
-                                renamed[category] = dir_name
-                            break
-                    if category in renamed:
-                        break
-
-        # Merge category data for renamed categories
-        if renamed:
-            logger.info("[Category Alignment] Merging %d categories:", len(renamed))
-            for old_name, new_name in renamed.items():
-                logger.info("  %s -> %s", old_name, new_name)
-
-                if new_name in self.categories:
-                    existing_kws = set(self.categories[new_name])
-                    for kw in self.categories.get(old_name, []):
-                        if kw not in existing_kws:
-                            self.categories[new_name].append(kw)
-                    self.categories.pop(old_name)
-                else:
-                    self.categories[new_name] = self.categories.pop(old_name)
-
-                for kw, cat in self.keyword_manager.keyword_to_category.items():
-                    if cat == old_name:
-                        self.keyword_manager.keyword_to_category[kw] = new_name
-
-                if old_name in self.progress_manager.category_download_counts:
-                    if new_name in self.progress_manager.category_download_counts:
-                        old_data = self.progress_manager.category_download_counts[old_name]
-                        new_data = self.progress_manager.category_download_counts[new_name]
-                        new_data["total"] = new_data.get("total", 0) + old_data.get("total", 0)
-                        old_kws = old_data.get("keywords", {})
-                        new_kws = new_data.get("keywords", {})
-                        for kw, count in old_kws.items():
-                            new_kws[kw] = new_kws.get(kw, 0) + count
-                        new_data["keywords"] = new_kws
-                        self.progress_manager.category_download_counts.pop(old_name)
-                    else:
-                        self.progress_manager.category_download_counts[new_name] = \
-                            self.progress_manager.category_download_counts.pop(old_name)
+            if (Path(CONFIG.output_dir) / old_name).is_dir():
+                continue
+            logger.info("[Category Alignment] %s -> %s", old_name, new_name)
+            self.categories[new_name] = self.categories.pop(old_name)
+            for kw, cat in self.keyword_manager.keyword_to_category.items():
+                if cat == old_name:
+                    self.keyword_manager.keyword_to_category[kw] = new_name
+            for mapping in (pm.category_download_counts, pm.target_overrides):
+                if old_name in mapping:
+                    mapping[new_name] = mapping.pop(old_name)
+            for paused in (pm.paused_categories, pm.paused_review_categories):
+                if old_name in paused:
+                    paused.remove(old_name)
+                    paused.add(new_name)
+            if old_name in self.category_downloaded_ids:
+                self.category_downloaded_ids.setdefault(new_name, set()).update(
+                    self.category_downloaded_ids.pop(old_name)
+                )
 
         # Report the folders that are not part of the task, then either
         # add them as empty categories (legacy) or leave them untouched
         stray = [
             dir_name for dir_name in existing_dirs.values()
             if dir_name not in self.categories
-            and not any(v == dir_name for v in renamed.values())
         ]
         if not stray:
             return
@@ -791,15 +734,21 @@ class SmartImageCrawler:
         and "post-deletion resume" cases.
         """
         logger.info("[Step 2] Starting iteration loop")
-        logger.info("  Per-category target: %d",
-                    self.progress_manager.get_effective_category_target())
-        logger.info("  Total target: %d", CONFIG.total_images)
+        logger.info("Category targets:\n%s", self.progress_manager.get_category_progress())
+        logger.info("  Total target: %d", self.progress_manager.total_target)
 
         keywords = initial_keywords
         while True:
             self._run_download_loop(keywords)
+            if self._stop_requested:
+                break
             self._flush_live_instructions_on_exit()
+            if self._stop_requested:
+                break
             self._process_pending_reviews()
+            if self._stop_requested:
+                break
+            needs_refill = self._check_continue_after_deletion()
             # Iteration budget exhausted: the download loop cannot run a
             # single iteration anymore, so re-entering it after deletions
             # would spin forever without progress — stop here instead
@@ -807,7 +756,7 @@ class SmartImageCrawler:
                 logger.info("Iteration budget exhausted (%d/%d), stopping",
                             self.current_iteration, CONFIG.max_iterations)
                 break
-            if not self._check_continue_after_deletion():
+            if not needs_refill:
                 break
             logger.info("Restarting download loop after deletion...")
             keywords = self._current_keywords
@@ -819,11 +768,9 @@ class SmartImageCrawler:
 
         while True:
             # Live-channel checkpoint: honour pause/stop, hot-update state
-            self._pause_event.wait()
-            if self._stop_requested:
+            if self._control_checkpoint():
                 logger.info("Stopping: user requested stop via live channel")
                 break
-            self._apply_live_instructions()
 
             should_continue, reason = self._should_continue_by_category()
             if not should_continue:
@@ -850,9 +797,11 @@ class SmartImageCrawler:
             # Execute download
             iteration_downloaded, downloaded_files = \
                 self._execute_download_iteration(iteration_keywords)
+            if self._download_should_stop():
+                break
             total_downloaded += iteration_downloaded
             logger.info("Iteration downloaded: %d (total: %d/%d)",
-                        iteration_downloaded, total_downloaded, CONFIG.total_images)
+                        iteration_downloaded, total_downloaded, self.progress_manager.total_target)
 
             # Review scope routing: normally per-keyword sampling by
             # SAMPLE_RATIO is enough, no full review at the end of every
@@ -875,8 +824,15 @@ class SmartImageCrawler:
             # backlog left over from a previous run also triggers a flush
             self._flush_pending_deletions_if_needed()
 
-            # Feedback cycle
-            feedback_result = self._execute_feedback_cycle()
+            if self._download_should_stop():
+                break
+            # Record this batch even when done, but don't spend model calls
+            # generating unused keywords for a completed task.
+            more = (
+                self.current_iteration < CONFIG.max_iterations
+                and self._should_continue_by_category()[0]
+            )
+            feedback_result = self._execute_feedback_cycle(expand=more)
 
             # Keyword quality statistics are already written inside the
             # feedback loop (evaluate_and_update) to the knowledge base as
@@ -895,23 +851,22 @@ class SmartImageCrawler:
             )
 
             # Iteration report
-            iteration_report = self.feedback_loop.generate_iteration_report(
-                self.current_iteration
-            )
-            logger.info(iteration_report)
+            logger.info(feedback_result.get("report", ""))
 
             # Keyword replenishment: call the LLM only when this iteration
             # downloaded nothing or every 3 iterations, to avoid spending
             # every iteration generating keywords while downloads stall;
             # generated results are fed straight back into the next
             # iteration so they are actually used for downloading
-            if iteration_downloaded == 0 or self.current_iteration % 3 == 0:
+            if more and (iteration_downloaded == 0 or self.current_iteration % 3 == 0):
                 self._generate_keywords_for_under_target(keywords)
                 if self._current_keywords:
                     keywords = self._current_keywords
 
             self._is_resumed = False
-            time.sleep(CONFIG.iteration_pause_seconds)
+            self._save_progress()
+            if more:
+                self.live_channel.wakeup.wait(CONFIG.iteration_pause_seconds)
 
     def _flush_live_instructions_on_exit(self):
         """Drain leftover live instructions when a download loop exits.
@@ -921,7 +876,8 @@ class SmartImageCrawler:
         "all", runs the one-shot full review so no instruction is ever
         left stuck in the pending state.
         """
-        self._apply_live_instructions()
+        if self._control_checkpoint():
+            return
         if self.review_scope == "all":
             logger.info("Loop finished: executing one-shot full review")
             self._execute_quality_evaluation([])
@@ -933,17 +889,11 @@ class SmartImageCrawler:
         finished category (all skipped, 0 downloads) before the feedback
         cycle regenerates keywords for the under-target ones.
         """
-        target = self.progress_manager.get_effective_category_target()
         paused = self.progress_manager.paused_categories
         usable: List[str] = []
         for kw in keywords:
             cat = self.keyword_manager.keyword_to_category.get(kw.lower())
-            count = (
-                self.progress_manager.category_download_counts
-                .get(cat, {}).get("total", 0)
-                if cat else 0
-            )
-            if cat and (cat in paused or count >= target):
+            if cat and (cat in paused or not self.progress_manager.remaining_for(cat)):
                 continue
             usable.append(kw)
         dropped = len(keywords) - len(usable)
@@ -1063,6 +1013,21 @@ class SmartImageCrawler:
             "paused_review_categories": sorted(review_paused),
         }
 
+    def _control_checkpoint(self, fast_only: bool = False) -> bool:
+        """Keep consuming commands while paused. A stop ends both loops."""
+        while not self._stop_requested:
+            self._apply_live_instructions(fast_only=fast_only)
+            if self._stop_requested or self._pause_event.is_set():
+                break
+            self.live_channel.wakeup.wait(timeout=0.5)
+        return self._stop_requested
+
+    def _download_should_stop(self) -> bool:
+        """Cheap check used on the controller thread inside download batches."""
+        if self.live_channel.wakeup.is_set() or not self._pause_event.is_set():
+            return self._control_checkpoint(fast_only=True)
+        return self._stop_requested
+
     def _apply_live_instructions(self, fast_only: bool = False):
         """
         Consume pending live instructions and hot-update crawler state.
@@ -1178,7 +1143,7 @@ class SmartImageCrawler:
                 category, existing_kw,
                 category_download_counts=self.progress_manager.category_download_counts,
                 global_downloaded_ids=self.global_downloaded_ids,
-                target_count=self.progress_manager.get_effective_category_target(),
+                target_count=self.progress_manager._target_of(category),
             )
             for kw in cat_kws:
                 self.keyword_manager.keyword_to_category[kw.lower()] = category
@@ -1208,29 +1173,20 @@ class SmartImageCrawler:
 
         available_platforms = get_enabled_platforms()
         if not available_platforms:
-            logger.error("No download platforms available")
-            return 0, []
+            raise RuntimeError("No download platforms available")
 
         logger.info("Using platforms: %s", ", ".join(available_platforms))
-        keywords_per_platform = max(1, len(keywords) // len(available_platforms))
+        completed_keywords = 0
 
         for i, platform in enumerate(available_platforms):
             if self._stop_requested:
                 break
 
-            start_idx = i * keywords_per_platform
-            end_idx = start_idx + keywords_per_platform
-            platform_keywords = keywords[start_idx:end_idx]
-            if not platform_keywords:
-                continue
-
-            for keyword in platform_keywords:
+            for keyword in keywords[i::len(available_platforms)]:
                 # Lightweight live checkpoint: criteria/stop/pause apply
                 # instantly between keywords; other actions are deferred
-                self._pause_event.wait()
-                if self._stop_requested:
+                if self._control_checkpoint(fast_only=True):
                     break
-                self._apply_live_instructions(fast_only=True)
 
                 # Mid-iteration deletion flush: per-keyword evaluations
                 # keep queuing low-quality images and a single iteration
@@ -1260,7 +1216,8 @@ class SmartImageCrawler:
                 )
                 current_count = cat_data.get("total", 0)
                 cat_target = self.progress_manager._target_of(category)
-                if current_count >= cat_target:
+                budget = min(CONFIG.images_per_keyword, self.progress_manager.remaining_for(category))
+                if budget <= 0:
                     logger.info("[%s] Skip: %s (%s reached target)",
                                 platform, keyword, category)
                     continue
@@ -1271,9 +1228,10 @@ class SmartImageCrawler:
 
                 try:
                     dl = self.downloader.get_downloader(platform)
+                    dl.should_stop = self._download_should_stop
                     downloaded, files, duplicate_count, total_searched = \
                         dl.download_batch(
-                            keyword, CONFIG.images_per_keyword,
+                            keyword, budget,
                             category=category,
                             global_downloaded_ids=self.global_downloaded_ids,
                         )
@@ -1311,12 +1269,12 @@ class SmartImageCrawler:
                     )
 
                     # Save progress periodically
-                    if (len(all_downloaded_files) %
-                            CONFIG.progress_save_interval_keywords == 0):
+                    completed_keywords += 1
+                    if completed_keywords % CONFIG.progress_save_interval_keywords == 0:
                         self._save_progress()
 
                     # Run quality evaluation immediately after each keyword's downloads finish (per-keyword review)
-                    if files:
+                    if files and not self._download_should_stop():
                         self._execute_quality_evaluation(files)
 
                 except Exception as e:
@@ -1381,7 +1339,7 @@ class SmartImageCrawler:
 
                 targets = [
                     p for p in all_images
-                    if p.name not in self.evaluator.evaluations
+                    if not is_valid_evaluation(self.evaluator.evaluations.get(p.name))
                     and p.parent.name.lower() not in review_paused_lower
                     and p.exists()
                 ]
@@ -1393,26 +1351,15 @@ class SmartImageCrawler:
             else:
                 logger.info("[Step 3] Evaluating %d images...",
                             len(downloaded_files))
-                # Files can vanish between download and evaluation
-                # (deletion flushes / manual cleanup); drop them here,
-                # otherwise the whole batch aborts inside stat()
+                # Do not overwrite historical grades or a human keep decision
+                # when re-sampling the library after an empty download round.
                 existing = [
-                    Path(f) for f in downloaded_files if os.path.exists(f)
+                    path for path in map(Path, downloaded_files)
+                    if path.is_file()
+                    and path.parent.name.lower() not in review_paused_lower
+                    and not is_valid_evaluation(self.evaluator.evaluations.get(path.name))
                 ]
-                dropped = len(downloaded_files) - len(existing)
-                if dropped:
-                    logger.info(
-                        "Skipped %d files missing at evaluation time",
-                        dropped,
-                    )
-                targets = self.evaluator.stratified_sample(
-                    existing, CONFIG.sample_ratio,
-                )
-                if review_paused_lower:
-                    targets = [
-                        p for p in targets
-                        if p.parent.name.lower() not in review_paused_lower
-                    ]
+                targets = self.evaluator.stratified_sample(existing, CONFIG.sample_ratio)
                 logger.info("Sampled %d images", len(targets))
 
             results = self.evaluator.evaluate_sample(
@@ -1421,30 +1368,10 @@ class SmartImageCrawler:
                 keyword_to_category=self.keyword_manager.keyword_to_category,
             )
 
-            low_quality = [
-                r for r in results.values()
-                if r.get("evaluation", {}).get("overall_score", 0)
-                   < CONFIG.min_quality_score
-            ]
-            logger.info("Evaluated %d, low quality: %d",
-                        len(results), len(low_quality))
-
-            if low_quality:
-                logger.info("%d low-quality images queued for review",
-                            len(low_quality))
-                for filename, data in results.items():
-                    evaluation = data.get("evaluation", {})
-                    score = evaluation.get("overall_score", 0)
-                    if score < CONFIG.min_quality_score:
-                        self.review_orchestrator.pending_review_images.append({
-                            "filename": filename,
-                            "score": score,
-                            "relevance_score": evaluation.get("relevance_score", 0),
-                            "image_content": evaluation.get("image_content", ""),
-                            "comments": evaluation.get("comments", ""),
-                            "file_path": data.get("file_path", ""),
-                            "search_keyword": data.get("search_keyword", ""),
-                        })
+            valid = sum(is_valid_evaluation(data) for data in results.values())
+            queued = self._queue_low_quality(results)
+            logger.info("Scored %d, failed %d, queued for review %d",
+                        valid, len(results) - valid, queued)
 
         except Exception as e:
             logger.error("Quality evaluation failed: %s", e)
@@ -1473,55 +1400,20 @@ class SmartImageCrawler:
         self._recalibrate_counts_after_deletion()
         self._save_progress()
 
-    def _sync_pending_queue_from_evaluations(self):
-        """Rebuild the pending review queue from the evaluation ledger.
-
-        The queue lives in memory and is lost on restart, while evaluation
-        scores survive in the storage backend; re-deriving the queue from
-        them ensures low-quality images found in a previous run are still
-        deleted after a restart.
-        """
+    def _queue_low_quality(self, records: Dict) -> int:
+        """Never treat failed or previously processed evaluations as low scores."""
         queue = self.review_orchestrator.pending_review_images
-        queued = {item.get("filename") for item in queue}
-        added = 0
-        stale: List[str] = []
-        for filename, data in self.evaluator.evaluations.items():
-            if filename in queued:
-                continue
-            evaluation = data.get("evaluation", {})
-            score = evaluation.get("overall_score", 0)
-            if score >= CONFIG.min_quality_score:
-                continue
-            file_path = data.get("file_path", "")
-            if not file_path or not os.path.exists(file_path):
-                # File already gone (deleted externally or by a previous
-                # flush): drop the stale ledger record so it stops
-                # triggering pointless flush cycles
-                stale.append(filename)
-                continue
-            queue.append({
-                "filename": filename,
-                "score": score,
-                "relevance_score": evaluation.get("relevance_score", 0),
-                "image_content": evaluation.get("image_content", ""),
-                "comments": evaluation.get("comments", ""),
-                "file_path": file_path,
-                "search_keyword": data.get("search_keyword", ""),
-            })
-            added += 1
-        if added:
-            logger.info(
-                "Recovered %d pending low-quality images from the "
-                "evaluation ledger", added,
-            )
-        if stale:
-            for filename in stale:
-                self.evaluator.evaluations.pop(filename, None)
-            self.evaluator.save_evaluations()
-            logger.info(
-                "Pruned %d stale evaluation records (files no longer "
-                "on disk)", len(stale),
-            )
+        queued = {item["filename"] for item in queue}
+        before = len(queue)
+        for filename, data in records.items():
+            if filename not in queued and is_pending_low_quality(data):
+                queue.append({"filename": filename, "score": data["evaluation"]["overall_score"]})
+        return len(queue) - before
+
+    def _sync_pending_queue_from_evaluations(self):
+        """Recover pending work without discarding the history used for feedback."""
+        self.review_orchestrator.pending_review_images.clear()
+        self._queue_low_quality(self.evaluator.evaluations)
 
     def _process_pending_reviews(self):
         """Process queued low-quality images (also recovers restart losses)."""
@@ -1536,26 +1428,18 @@ class SmartImageCrawler:
         file count (reflecting the real gap).
         """
         self.id_collector.scan_all(force=True)
-        disk_global = self.id_collector.get_global_ids()
         disk_category = self.id_collector.get_all_category_ids()
+        self.global_downloaded_ids.update(self.id_collector.get_global_ids())
+        for category, ids in disk_category.items():
+            self.category_downloaded_ids.setdefault(category, set()).update(ids)
+        for ids in self.category_downloaded_ids.values():
+            self.global_downloaded_ids.update(ids)
 
-        history_global = set()
-        for ids in self.progress_manager.category_downloaded_ids.values():
-            history_global.update(ids)
-        self.global_downloaded_ids = disk_global | history_global
-        self.category_downloaded_ids = {
-            cat: disk_category.get(cat, set())
-            | set(self.progress_manager.category_downloaded_ids.get(cat, set()))
-            for cat in set(disk_category) | set(self.progress_manager.category_downloaded_ids)
-        }
-
-        # Counts still follow the actual on-disk file count: categories whose
-        # directories were emptied reset to zero, so inflated counts cannot
-        # hide the real gap and cause a false "target met"
-        for category in list(self.progress_manager.category_download_counts):
-            ids = disk_category.get(category)
-            self.progress_manager.category_download_counts[category]["total"] = \
-                len(ids) if ids else 0
+        pm = self.progress_manager
+        pm.global_downloaded_ids = self.global_downloaded_ids
+        pm.category_downloaded_ids = self.category_downloaded_ids
+        for category, counts in pm.category_download_counts.items():
+            counts["total"] = len(disk_category.get(category, ()))
 
     def _check_continue_after_deletion(self) -> bool:
         """Check if we should continue after deleting low-quality images."""
@@ -1570,7 +1454,7 @@ class SmartImageCrawler:
     #  Feedback cycle                                                      #
     # ------------------------------------------------------------------ #
 
-    def _execute_feedback_cycle(self) -> Dict:
+    def _execute_feedback_cycle(self, *, expand: bool = True) -> Dict:
         """Run one feedback cycle iteration."""
         logger.info("[Step 4] Running feedback cycle...")
 
@@ -1579,6 +1463,9 @@ class SmartImageCrawler:
                 self.feedback_loop,
                 self.keyword_mapping,
                 self.current_iteration,
+                target=self.progress_manager.total_target,
+                total_downloaded=self.progress_manager.active_count,
+                expand=expand,
             )
 
             effectiveness = result.get("update_result", {}).get("effectiveness", {})
@@ -1609,14 +1496,16 @@ class SmartImageCrawler:
         logger.info("Generating final report")
         logger.info("=" * 60)
 
-        total_downloaded = len(self.evaluator.get_downloaded_images())
-        total_evaluated = len(self.evaluator.evaluations)
+        target = self.progress_manager.total_target
+        total_downloaded = self.progress_manager.active_count
+        total_evaluated = sum(map(is_valid_evaluation, self.evaluator.evaluations.values()))
+        failed = len(self.evaluator.evaluations) - total_evaluated
 
         logger.info("## Download stats")
         logger.info("- Total images: %d", total_downloaded)
-        logger.info("- Evaluated: %d", total_evaluated)
-        logger.info("- Target: %d", CONFIG.total_images)
-        pct = total_downloaded / CONFIG.total_images * 100 if CONFIG.total_images else 0
+        logger.info("- Evaluated: %d, failed: %d", total_evaluated, failed)
+        logger.info("- Target: %d", target)
+        pct = total_downloaded / target * 100 if target else 0
         logger.info("- Completion: %.1f%%", pct)
 
         logger.info("## Keyword stats")
@@ -1640,8 +1529,8 @@ class SmartImageCrawler:
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
             f.write(f"Download stats:\n")
             f.write(f"- Total images: {total_downloaded}\n")
-            f.write(f"- Evaluated: {total_evaluated}\n")
-            f.write(f"- Target: {CONFIG.total_images}\n")
+            f.write(f"- Evaluated: {total_evaluated}\n- Failed evaluations: {failed}\n")
+            f.write(f"- Target: {target}\n")
             f.write(f"- Completion: {pct:.1f}%\n\n")
             f.write(kb_report)
             f.write("\n" + mb_report)
@@ -1665,9 +1554,6 @@ class SmartImageCrawler:
             # Review criteria are persisted with progress so the effective
             # requirement standard is not lost across restarts
             pm.requirement_criteria = self.evaluator.requirement_criteria
-            # Record the docs fingerprint so a later restart can detect a
-            # changed/new requirement document and force a clean re-parse
-            pm.requirement_fingerprint = self._compute_docs_fingerprint()
 
             # Sync keyword manager state
             pm.keyword_to_category = self.keyword_manager.keyword_to_category
@@ -1706,47 +1592,18 @@ class SmartImageCrawler:
         km.keyword_duplicate_rates = pm.keyword_duplicate_rates
         km.categories = self.categories
 
-        # Sync IDs: merge historical IDs from the progress file with the disk
-        # scan result. The dedup set must keep historical IDs (even when the
-        # corresponding files were deleted); otherwise after a restart the same
-        # keyword returns the same batch of images again, causing
-        # "already downloaded globally yet downloaded again"
-        self.id_collector.scan_all(force=True)
-        disk_global = self.id_collector.get_global_ids()
-        disk_category = self.id_collector.get_all_category_ids()
-
-        history_global = set()
-        for ids in pm.category_downloaded_ids.values():
-            history_global.update(ids)
-        self.global_downloaded_ids = disk_global | history_global
-
-        self.category_downloaded_ids = {
-            cat: disk_category.get(cat, set())
-            | set(pm.category_downloaded_ids.get(cat, set()))
-            for cat in set(disk_category) | set(pm.category_downloaded_ids)
-        }
-
-        for category in list(pm.category_download_counts):
-            # Count calibration follows the actual on-disk file count:
-            # categories with emptied directories reset to zero, so inflated
-            # counts in the progress file cannot make the program wrongly
-            # conclude "target met" and exit; do not calibrate with the merged
-            # category_downloaded_ids, or historical IDs would inflate counts
-            ids = disk_category.get(category)
-            pm.category_download_counts[category]["total"] = \
-                len(ids) if ids else 0
-
-        # Categories whose images were deleted after the folder was absorbed
-        # into an earlier task would be restored as unreachable 0-image
-        # jobs: drop them before aligning the rest with the folders on disk
-        self._prune_ghost_categories(disk_category)
+        # Resolve a folder's actual spelling before counting it. Retain
+        # historical IDs for deduplication, even when files were removed.
+        self.category_downloaded_ids = pm.category_downloaded_ids
         self._reconcile_categories_with_dirs()
+        self._init_category_counts()
+        self._recalibrate_counts_after_deletion()
+        self._prune_ghost_categories()
 
-        # Restore review criteria: prefer the value persisted in the progress
-        # file; when an old progress file lacks that field, recover the latest
-        # version from the criteria history (criteria_history.json)
+        # A fingerprinted task can intentionally have no criteria. Only
+        # legacy progress needs the fallback to the last historical entry.
         persisted_criteria = pm.requirement_criteria
-        if not persisted_criteria:
+        if not persisted_criteria and not pm.requirement_fingerprint:
             persisted_criteria = self.evaluator.get_latest_history_criteria()
         if persisted_criteria:
             self.evaluator.set_requirement_criteria(
@@ -1761,7 +1618,7 @@ class SmartImageCrawler:
             total = data.get("total", 0)
             kw_count = len(data.get("keywords", {}))
             logger.info("    - %s: %d/%d (%d keywords)",
-                        cat, total, CONFIG.images_per_category, kw_count)
+                        cat, total, pm._target_of(cat), kw_count)
 
         return True
 
@@ -1782,10 +1639,13 @@ def main():
     parser.add_argument("--output-dir", help="Output directory")
     parser.add_argument("--docs-dir", help="Documents directory")
     parser.add_argument("--batch-size", type=int,
-                        help="Batch download size")
+                        help="Maximum new images per keyword")
 
     args = parser.parse_args()
 
+    for flag, value in (("--total-images", args.total_images), ("--batch-size", args.batch_size)):
+        if value is not None and value <= 0:
+            parser.error(f"{flag} must be positive")
     config_overrides = {}
     if args.total_images:
         config_overrides["total_images"] = args.total_images
@@ -1794,14 +1654,13 @@ def main():
     if args.docs_dir:
         config_overrides["docs_dir"] = args.docs_dir
     if args.batch_size:
-        config_overrides["batch_size"] = args.batch_size
+        config_overrides["images_per_keyword"] = args.batch_size
 
     crawler = SmartImageCrawler(config_overrides)
 
-    if args.resume:
-        crawler.resume()
-    else:
-        crawler.run()
+    success = crawler.resume() if args.resume else crawler.run()
+    if not success:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

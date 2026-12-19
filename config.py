@@ -138,6 +138,9 @@ class SystemConfig:
     # Quality assessment
     sample_ratio: float = 0.1
     min_quality_score: float = 6.0
+    auto_delete: bool = False
+    enable_quarantine: bool = True
+    eval_max_retries: int = 2
     # Full review gate: allow one-shot "review all" / per-category full
     # review directives. When False those directives are rejected and only
     # SAMPLE_RATIO sampling review runs (full review is very slow on large
@@ -147,7 +150,7 @@ class SystemConfig:
     eval_max_concurrent: int = 3
     # Max output tokens per image evaluation: the evaluation JSON contains
     # long text fields (comments/image_content); too small a value truncates
-    # the output, breaks JSON parsing and falls back to default scores
+    # the output, breaks JSON parsing and requires a retry
     eval_max_tokens: int = 1500
 
     # Reference image analysis (docs directory)
@@ -314,6 +317,9 @@ def load_config_from_env():
     CONFIG.max_used_keywords = _get_env_int("MAX_USED_KEYWORDS", CONFIG.max_used_keywords)
     CONFIG.sample_ratio = _get_env_float("SAMPLE_RATIO", CONFIG.sample_ratio)
     CONFIG.min_quality_score = _get_env_float("MIN_QUALITY_SCORE", CONFIG.min_quality_score)
+    CONFIG.auto_delete = _get_env_bool("AUTO_DELETE", CONFIG.auto_delete)
+    CONFIG.enable_quarantine = _get_env_bool("ENABLE_QUARANTINE", CONFIG.enable_quarantine)
+    CONFIG.eval_max_retries = max(0, _get_env_int("EVAL_MAX_RETRIES", CONFIG.eval_max_retries))
     CONFIG.enable_full_review = _get_env_bool(
         "ENABLE_FULL_REVIEW", CONFIG.enable_full_review
     )

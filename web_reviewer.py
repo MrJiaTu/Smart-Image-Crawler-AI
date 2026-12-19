@@ -10,7 +10,7 @@ import os
 import webbrowser
 import threading
 import logging
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -61,31 +61,22 @@ class WebReviewer:
 
         @self.app.route("/api/submit", methods=["POST"])
         def submit():
-            data = request.json
-            to_delete_indices = data.get("to_delete", [])
-
-            to_delete_images = [
-                self.images[i] for i in to_delete_indices
-                if i < len(self.images)
-            ]
-
-            deleted = 0
-            errors: List[str] = []
-
-            for img in to_delete_images:
-                file_path = img["file_path"]
-                try:
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                        deleted += 1
-                        if img["filename"] in self.evaluator.evaluations:
-                            del self.evaluator.evaluations[img["filename"]]
-                    else:
-                        errors.append(f"File not found: {file_path}")
-                except Exception as e:
-                    errors.append(f"Delete failed {file_path}: {e}")
-
-            self.evaluator.save_evaluations()
+            data = request.get_json(silent=True)
+            indices = data.get("to_delete") if isinstance(data, dict) else None
+            if not isinstance(indices, list) or any(
+                type(i) is not int or not 0 <= i < len(self.images) for i in indices
+            ):
+                return jsonify(success=False, error="Invalid selection"), 400
+            if self.review_complete:
+                return jsonify(success=False, error="Review already submitted"), 409
+            selected = set(indices)
+            decisions = {
+                item["filename"]: index in selected
+                for index, item in enumerate(self.images)
+            }
+            deleted, errors = self.evaluator._process_low_quality(
+                delete=True, decisions=decisions,
+            )
 
             self.deleted_count = deleted
             self.errors = errors
@@ -128,12 +119,25 @@ class WebReviewer:
         logger.info("Click 'Submit Review' when done")
         logger.info("=" * 60)
 
-        # Auto-open browser after a short delay
-        threading.Timer(
-            1.5, lambda: webbrowser.open(f"http://localhost:{self.port}")
-        ).start()
+        # Bind before opening a browser. Werkzeug can raise SystemExit on
+        # bind failure and must not take down the crawler with it.
+        from werkzeug.serving import make_server
+        try:
+            httpd = make_server("127.0.0.1", self.port, self.app)
+        except (OSError, SystemExit) as exc:
+            return 0, [f"Cannot start review server on port {self.port}: {exc}"]
 
-        self.app.run(port=self.port, debug=False, use_reloader=False)
+        with httpd as server:
+            server.timeout = 0.5
+            opener = threading.Timer(
+                1.5, lambda: webbrowser.open(f"http://localhost:{self.port}")
+            )
+            opener.start()
+            try:
+                while not self.review_complete and not self.evaluator.should_stop():
+                    server.handle_request()
+            finally:
+                opener.cancel()
         return self.deleted_count, self.errors
 
 

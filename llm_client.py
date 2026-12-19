@@ -7,7 +7,6 @@ Provides unified interface for keyword expansion and image quality evaluation.
 """
 
 import io
-import json
 import time
 import base64
 import logging
@@ -19,7 +18,6 @@ from abc import ABC, abstractmethod
 from config import LLM_CONFIG, CONFIG
 from prompt_manager import prompt_manager
 from json_utils import (
-    extract_json_from_text,
     parse_evaluation_response,
     parse_keywords_response,
 )
@@ -99,7 +97,7 @@ class DoubaoClient(BaseLLMClient):
             # Include the response body to help locate configuration issues
             # such as a nonexistent model ID
             raise requests.exceptions.HTTPError(
-                f"{e} | response: {response.text[:300]}"
+                f"{e} | response: {response.text[:300]}", response=response,
             ) from e
         result = response.json()
         return result["choices"][0]["message"]["content"]
@@ -139,7 +137,7 @@ class DoubaoClient(BaseLLMClient):
 
     def chat_completion_with_image(
         self, messages: List[Dict], temperature: float = 0.3,
-        max_tokens: int = 1000,
+        max_tokens: int = 1000, retries: int = 2,
     ) -> str:
         """Call the Doubao multimodal model with text + image messages."""
         if not self.is_available():
@@ -147,25 +145,17 @@ class DoubaoClient(BaseLLMClient):
         if not self.model:
             raise RuntimeError("Doubao model not configured (DOUBAO_MODEL)")
 
-        max_retries = 3
-        for attempt in range(max_retries):
+        for attempt in range(retries + 1):
             try:
                 return self._chat_completion_via_http(
                     messages, model=self.model,
                     temperature=temperature, max_tokens=max_tokens,
                 )
             except requests.exceptions.Timeout:
-                if attempt < max_retries - 1:
-                    logger.info("Doubao vision API timeout, retry %d/%d...",
-                                attempt + 2, max_retries)
-                    time.sleep(5)
-                else:
-                    raise RuntimeError(
-                        f"Doubao vision API failed after {max_retries} "
-                        f"retries (timeout)"
-                    )
-            except requests.exceptions.RequestException as e:
-                raise RuntimeError(f"Doubao vision API request error: {e}")
+                if attempt == retries:
+                    raise
+                logger.info("Doubao vision timeout, retry %d/%d", attempt + 1, retries)
+                time.sleep(5)
 
     def supports_vision(self) -> bool:
         """Probe whether DOUBAO_MODEL actually accepts image input.
@@ -326,7 +316,7 @@ class LMStudioClient(BaseLLMClient):
                 return True
         return False
 
-    def _chat_completion(self, data: Dict, timeout: int) -> str:
+    def _chat_completion(self, data: Dict, timeout: int, retries: int = _MAX_RETRIES) -> str:
         """POST /chat/completions with transient-failure retry.
 
         Returns the assistant message content. On final failure raises
@@ -336,7 +326,7 @@ class LMStudioClient(BaseLLMClient):
         headers = {"Content-Type": "application/json"}
         last_error: Optional[RuntimeError] = None
 
-        for attempt in range(self._MAX_RETRIES + 1):
+        for attempt in range(retries + 1):
             try:
                 response = requests.post(
                     f"{self.api_url}/chat/completions",
@@ -345,6 +335,8 @@ class LMStudioClient(BaseLLMClient):
                 response.raise_for_status()
                 return self._extract_choice(response.json())
             except requests.exceptions.RequestException as e:
+                if not retries:
+                    raise
                 body = ""
                 if isinstance(e, requests.exceptions.HTTPError) \
                         and e.response is not None:
@@ -353,10 +345,10 @@ class LMStudioClient(BaseLLMClient):
                     f"{e} | response: {body}" if body else f"{e}"
                 )
                 if self._is_transient_error(e, body) \
-                        and attempt < self._MAX_RETRIES:
+                        and attempt < retries:
                     logger.warning(
                         "[LMStudio] Request failed (attempt %d/%d), retrying: %s",
-                        attempt + 1, self._MAX_RETRIES + 1, last_error,
+                        attempt + 1, retries + 1, last_error,
                     )
                     time.sleep(self._RETRY_BACKOFF[
                         min(attempt, len(self._RETRY_BACKOFF) - 1)
@@ -378,7 +370,7 @@ class LMStudioClient(BaseLLMClient):
 
     def chat_completion_with_image(
         self, messages: List[Dict], temperature: float = 0.3,
-        max_tokens: int = 1500,
+        max_tokens: int = 1500, retries: int = _MAX_RETRIES,
     ) -> str:
         """Call LM Studio vision model with image input."""
         if not self.is_available():
@@ -391,7 +383,7 @@ class LMStudioClient(BaseLLMClient):
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             },
-            timeout=180,
+            timeout=180, retries=retries,
         )
 
 
@@ -822,7 +814,7 @@ class ImageEvaluator:
         """
         file_path = Path(image_path)
         if not file_path.exists():
-            return self._default_evaluation("Image file does not exist")
+            raise FileNotFoundError(image_path)
 
         file_size = file_path.stat().st_size
 
@@ -834,10 +826,7 @@ class ImageEvaluator:
                 image_path, search_keyword, file_size, category, requirement,
                 reference_images=reference_images,
             )
-        else:
-            return self._evaluate_with_text(
-                file_path.name, file_size, search_keyword, category, requirement
-            )
+        raise RuntimeError("Image evaluation requires a vision model")
 
     def _evaluate_with_vision(
         self, image_path: str, search_keyword: str,
@@ -927,51 +916,30 @@ class ImageEvaluator:
 
             messages = [{"role": "user", "content": content}]
 
-            response = self.llm_client.chat_completion_with_image(
-                messages, temperature=0.3,
-                max_tokens=CONFIG.eval_max_tokens,
-            )
-            return parse_evaluation_response(response)
+            return self._request_score(messages)
 
         except Exception as e:
-            logger.warning("Vision evaluation failed: %s", e)
-            return self._default_evaluation(f"Vision evaluation failed: {e}")
+            raise RuntimeError(f"Vision evaluation failed: {e}") from e
 
-    def _evaluate_with_text(
-        self, filename: str, file_size: int,
-        search_keyword: str, category: str = "", requirement: str = "",
-    ) -> Dict:
-        """Evaluate using a text-only model (based on file metadata)."""
-        category_info = (
-            f"\nCategory: {category}" if category else "\nCategory: unspecified"
-        )
-        requirement_info = (
-            f"\nRequirement standard: {requirement}" if requirement else ""
-        )
-        prompt = prompt_manager.render(
-            "image_evaluation_text",
-            filename=filename,
-            file_size_kb=f"{file_size / 1024:.1f}",
-            search_keyword_display=search_keyword or "unspecified",
-            category_info=category_info,
-            requirement_info=requirement_info,
-            category_label=category or "unspecified",
-        )
-        response = self.llm_client.generate_text(prompt)
-        return parse_evaluation_response(response)
-
-    @staticmethod
-    def _default_evaluation(reason: str = "") -> Dict:
-        """Return a neutral default evaluation."""
-        return {
-            "technical_score": 5.0,
-            "relevance_score": 5.0,
-            "aesthetic_score": 5.0,
-            "utility_score": 5.0,
-            "overall_score": 5.0,
-            "comments": reason or "Default evaluation",
-            "image_content": "Unable to identify",
-        }
+    def _request_score(self, messages: List[Dict]) -> Dict:
+        """Share one retry budget between transport errors and invalid replies."""
+        options = {"temperature": 0.3, "max_tokens": CONFIG.eval_max_tokens}
+        if isinstance(self.llm_client, (DoubaoClient, LMStudioClient)):
+            options["retries"] = 0  # Disable nested client retries for scoring.
+        retries = CONFIG.eval_max_retries
+        for attempt in range(retries + 1):
+            try:
+                reply = self.llm_client.chat_completion_with_image(messages, **options)
+                return parse_evaluation_response(reply)
+            except (ValueError, TimeoutError, requests.RequestException) as exc:
+                if attempt == retries:
+                    raise
+                if isinstance(exc, requests.RequestException):
+                    body = exc.response.text[:300] if exc.response is not None else ""
+                    if not LMStudioClient._is_transient_error(exc, body):
+                        raise
+                logger.warning("Retrying evaluation (%d/%d): %s", attempt + 1, retries, exc)
+                time.sleep(min(2 ** attempt, 8))
 
 
 # ------------------------------------------------------------------ #
@@ -999,7 +967,7 @@ def evaluate_image(
     client = (
         LLMClientFactory.get_client(model_type)
         if model_type
-        else LLMClientFactory.get_available_client()
+        else LLMClientFactory.get_evaluation_client()
     )
     evaluator = ImageEvaluator(client)
     return evaluator.evaluate_image(image_path, criteria=criteria)

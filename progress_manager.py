@@ -48,6 +48,8 @@ class ProgressManager:
         # Per-category download targets set at runtime via live console;
         # falls back to the global effective target when absent.
         self.target_overrides: Dict[str, int] = {}
+        self.document_targets: Dict[str, int] = {}
+        self.total_override: int | None = None
 
         # Categories whose downloads are temporarily paused via the
         # live console; persisted with progress so restarts keep them paused.
@@ -78,6 +80,8 @@ class ProgressManager:
             "used_keywords": self.used_keywords,
             "keyword_duplicate_rates": self.keyword_duplicate_rates,
             "target_overrides": self.target_overrides,
+            "document_targets": self.document_targets,
+            "total_override": self.total_override,
             "paused_categories": sorted(self.paused_categories),
             "paused_review_categories": sorted(self.paused_review_categories),
             "requirement_criteria": self.requirement_criteria,
@@ -114,6 +118,9 @@ class ProgressManager:
             # base (keywords.json)
             self.keyword_duplicate_rates = data.get("keyword_duplicate_rates", {})
             self.target_overrides = data.get("target_overrides", {})
+            self.document_targets = data.get("document_targets", {})
+            if self.total_override is None:
+                self.total_override = data.get("total_override")
             self.paused_categories = set(data.get("paused_categories", []))
             self.paused_review_categories = set(
                 data.get("paused_review_categories", [])
@@ -127,7 +134,8 @@ class ProgressManager:
 
             raw_category_ids = data.get("category_downloaded_ids", {})
             self.category_downloaded_ids = {
-                k: set(v) for k, v in raw_category_ids.items()
+                k: set(map(str, v.get("ids", []) if isinstance(v, dict) else v))
+                for k, v in raw_category_ids.items()
             }
 
             # Backward compatibility: old format used plain int counts
@@ -182,31 +190,51 @@ class ProgressManager:
     #  Query helpers                                                       #
     # ------------------------------------------------------------------ #
 
-    def get_effective_category_target(self) -> int:
-        """
-        Return the effective per-category target.
+    @property
+    def total_limit(self) -> int | None:
+        """Only an explicit total is a hard cap. Config targets are minima."""
+        return self.total_override or self.document_targets.get("total_images")
 
-        When the sum of per-category targets cannot satisfy TOTAL_IMAGES
-        (e.g. 3 categories x 150 = 450 < 1000), all categories would hit
-        their target while the total is unreachable — downloads get skipped
-        but the loop never stops. Raise the effective target to
-        ceil(TOTAL_IMAGES / category_count) to avoid this deadlock.
-        """
-        base = CONFIG.images_per_category
-        n_cats = max(1, len(self.category_download_counts) or len(self.categories))
-        required = math.ceil(CONFIG.total_images / n_cats)
-        return max(base, required)
+    @property
+    def total_target(self) -> int:
+        if self.total_limit is not None:
+            return self.total_limit
+        return sum(self._target_of(cat) for cat in self.category_download_counts)
+
+    def get_effective_category_target(self) -> int:
+        n = max(1, len(self.category_download_counts) or len(self.categories))
+        if self.total_limit is not None:
+            return math.ceil(self.total_limit / n)
+        return self.document_targets.get(
+            "per_category", max(CONFIG.images_per_category, math.ceil(CONFIG.total_images / n))
+        )
 
     def _target_of(self, category: str) -> int:
-        """
-        Effective download target for a single category.
-
-        Runtime overrides set via the live console take precedence;
-        otherwise the global effective target applies.
-        """
         if category in self.target_overrides:
             return self.target_overrides[category]
-        return self.get_effective_category_target()
+        if self.total_limit is None:
+            return self.get_effective_category_target()
+
+        # Reserve live overrides first. Assign remainder slots in document
+        # order, so the last category never causes a rounded-up overshoot.
+        categories = self.category_download_counts or self.categories
+        free = [cat for cat in categories if cat not in self.target_overrides]
+        if category not in free:
+            return 0
+        reserved = sum(self.target_overrides.get(cat, 0) for cat in categories)
+        share, extra = divmod(max(0, self.total_limit - reserved), len(free))
+        return share + int(free.index(category) < extra)
+
+    @property
+    def active_count(self) -> int:
+        return sum(data["total"] for data in self.category_download_counts.values())
+
+    def remaining_for(self, category: str) -> int:
+        have = self.category_download_counts.get(category, {}).get("total", 0)
+        gap = self._target_of(category) - have
+        if self.total_limit is not None:
+            gap = min(gap, self.total_limit - self.active_count)
+        return max(0, gap)
 
     def get_category_progress(self) -> str:
         """Return a formatted string showing per-category progress."""
@@ -236,8 +264,7 @@ class ProgressManager:
         """
         result: List[tuple] = []
         for cat, data in self.category_download_counts.items():
-            total = data.get("total", 0)
-            gap = self._target_of(cat) - total
+            gap = self.remaining_for(cat)
             if gap > 0:
                 existing_kws = list(data.get("keywords", {}).keys())
                 result.append((cat, gap, existing_kws))
@@ -251,33 +278,14 @@ class ProgressManager:
         block stopping (when all active categories met their targets) nor
         keep the loop spinning when only paused categories remain under-target.
         """
-        paused = self.paused_categories
-        under_target = []
-        for cat, data in self.category_download_counts.items():
-            if cat in paused:
-                continue
-            if data.get("total", 0) < self._target_of(cat):
-                under_target.append(cat)
-
+        under_target = [cat for cat in self.category_download_counts
+                        if cat not in self.paused_categories and self.remaining_for(cat)]
         if under_target:
             return True, f"Under-target categories: {', '.join(under_target)}"
-
-        if paused:
-            # When some categories are paused, judge by active categories
-            # only: stop once all active ones meet their targets, instead of
-            # spinning to max_iterations because paused categories cannot
-            # contribute downloads
-            return False, "All active categories met targets (paused excluded)"
-
-        total = sum(
-            d.get("total", 0) for d in self.category_download_counts.values()
-        )
-        if total < CONFIG.total_images:
-            return True, (
-                f"All categories met, but total not reached: "
-                f"{total}/{CONFIG.total_images}"
-            )
-
+        if self.paused_categories:
+            return False, "No work remaining in active categories"
+        if self.total_limit and self.active_count < self.total_limit:
+            return False, "Explicit category targets leave no room for the remaining total"
         return False, "All targets met"
 
     def get_priority_keywords(self, keywords: List[str]) -> List[str]:

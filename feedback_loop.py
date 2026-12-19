@@ -8,13 +8,13 @@ image search quality over iterations.
 """
 
 import logging
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Optional
 from datetime import datetime
 
 from config import CONFIG
 from knowledge_base import KnowledgeBase, MemoryBase
 from llm_client import LLMClientFactory, KeywordExpander
-from image_evaluator import ImageQualityEvaluator
+from image_evaluator import ImageQualityEvaluator, is_valid_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -88,12 +88,9 @@ class FeedbackLoop:
             low_count = 0
 
             for filename in image_files:
-                if filename in self.evaluator.evaluations:
-                    score = (
-                        self.evaluator.evaluations[filename]
-                        .get("evaluation", {})
-                        .get("overall_score", 0)
-                    )
+                record = self.evaluator.evaluations.get(filename)
+                if is_valid_evaluation(record):
+                    score = record["evaluation"]["overall_score"]
                     evaluated += 1
                     total_score += score
                     if score < CONFIG.min_quality_score:
@@ -114,6 +111,7 @@ class FeedbackLoop:
                 "average_score": round(avg_score, 2),
                 "low_quality_count": low_count,
                 "effectiveness": (
+                    "unknown" if not evaluated else
                     "good" if avg_score >= CONFIG.min_quality_score else "poor"
                 ),
             }
@@ -336,15 +334,19 @@ class FeedbackLoop:
             all_keywords = list(set(good_keywords + new_keywords))
             return all_keywords[: CONFIG.keywords_per_expansion]
 
-    def generate_iteration_report(self, iteration: int) -> str:
+    def generate_iteration_report(
+        self, iteration: int, *, target: int | None = None, total_downloaded: int | None = None,
+    ) -> str:
         """Generate a text report for the current iteration."""
-        total_downloaded = len(self.evaluator.get_downloaded_images())
-        total_evaluated = len(self.evaluator.evaluations)
+        if total_downloaded is None:
+            total_downloaded = len(self.evaluator.get_downloaded_images())
+        if target is None:
+            target = CONFIG.total_images
+        total_evaluated = sum(map(is_valid_evaluation, self.evaluator.evaluations.values()))
         good = self.kb.get_good_keywords()
         poor = self.kb.get_poor_keywords()
         pct = (
-            total_downloaded / CONFIG.total_images * 100
-            if CONFIG.total_images else 0
+            total_downloaded / target * 100 if target else 0
         )
 
         report = (
@@ -354,7 +356,7 @@ class FeedbackLoop:
             f"## Download stats\n"
             f"- Total images: {total_downloaded}\n"
             f"- Evaluated: {total_evaluated}\n"
-            f"- Target: {CONFIG.total_images}\n"
+            f"- Target: {target}\n"
             f"- Progress: {pct:.1f}%\n\n"
             f"## Keyword stats\n"
             f"- Good: {len(good)}\n"
@@ -471,6 +473,10 @@ def run_feedback_iteration(
     feedback_loop: FeedbackLoop,
     keyword_mapping: Dict[str, List[str]],
     iteration: int,
+    *,
+    target: int | None = None,
+    total_downloaded: int | None = None,
+    expand: bool = True,
 ) -> Dict:
     """Run one feedback iteration and return structured results.
 
@@ -479,10 +485,14 @@ def run_feedback_iteration(
     this function no longer provides a parallel stopping criterion.
     """
     update_result = feedback_loop.evaluate_and_update(keyword_mapping)
-    report = feedback_loop.generate_iteration_report(iteration)
-    next_keywords = feedback_loop.get_next_iteration_keywords(
-        list(keyword_mapping.keys()), iteration=iteration,
+    report = feedback_loop.generate_iteration_report(
+        iteration, target=target, total_downloaded=total_downloaded,
     )
+    next_keywords = list(keyword_mapping)
+    if expand:
+        next_keywords = feedback_loop.get_next_iteration_keywords(
+            next_keywords, iteration=iteration,
+        )
     return {
         "update_result": update_result,
         "report": report,

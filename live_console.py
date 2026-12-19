@@ -330,17 +330,16 @@ class LiveConsole:
         if self._thread and self._thread.is_alive():
             return True
 
+        from werkzeug.serving import make_server
+        try:
+            server = make_server("127.0.0.1", self.port, self.app, threaded=True)
+        except (OSError, SystemExit) as exc:
+            logger.error("Cannot start live console on port %d: %s", self.port, exc)
+            return False
+
         def _run():
-            try:
-                self.app.run(
-                    host="127.0.0.1", port=self.port,
-                    debug=False, use_reloader=False, threaded=True,
-                )
-            except OSError as e:
-                logger.error(
-                    "[LiveConsole] Failed to bind port %d: %s",
-                    self.port, e,
-                )
+            with server:
+                server.serve_forever()
 
         self._thread = threading.Thread(
             target=_run, daemon=True, name="LiveConsole",

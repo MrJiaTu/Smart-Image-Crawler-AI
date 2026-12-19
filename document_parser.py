@@ -485,21 +485,8 @@ class DocumentParser:
             image_note=image_note,
         )
 
-        try:
-            response = client.generate_text(prompt)
-            result = self._parse_json_response(response)
-            logger.info(
-                "LLM parsing done: %d keywords, %d categories",
-                len(result.get("keywords", [])),
-                len(result.get("categories", {})),
-            )
-            return result
-
-        except Exception as e:
-            logger.error("LLM parsing failed: %s", e)
-            logger.info("Falling back to simple keyword extraction...")
-            # Even on failure, try fallback processing with the truncated content
-            return self._fallback_parse(truncated_content)
+        # An invalid response must never create a fabricated download job.
+        return self._parse_json_response(client.generate_text(prompt))
 
     def _parse_json_response(self, response: str) -> Dict:
         """Parse LLM JSON response with multiple fallback strategies."""
@@ -526,47 +513,6 @@ class DocumentParser:
                 pass
 
         raise ValueError("Cannot parse JSON from LLM response")
-
-    @staticmethod
-    def _fallback_parse(content: str) -> Dict:
-        """Simple heuristic keyword extraction (no LLM)."""
-        # Detect categories from document content
-        categories: Dict[str, List[str]] = {}
-        
-        # Look for specific category patterns in the document
-        content_lower = content.lower()
-        
-        # Check for Portrait Photography
-        if 'portrait' in content_lower and 'photography' in content_lower:
-            categories["Portrait_Photography"] = ["portrait", "people", "face", "headshot", "personal"]
-        
-        # Check for Landscape Photography
-        if 'landscape' in content_lower and 'photography' in content_lower:
-            categories["Landscape_Photography"] = ["landscape", "scenery", "outdoor", "environment", "natural_view"]
-        
-        # Check for Nature Photography
-        if 'nature' in content_lower and 'photography' in content_lower:
-            categories["Nature_Photography"] = ["nature", "wildlife", "plants", "animals", "natural"]
-        
-        # Fallback if no specific categories found
-        if not categories:
-            categories["Portrait_Photography"] = ["portrait", "people", "face", "headshot", "personal"]
-            categories["Landscape_Photography"] = ["landscape", "scenery", "outdoor", "environment", "natural_view"]
-            categories["Nature_Photography"] = ["nature", "wildlife", "plants", "animals", "natural"]
-
-        keywords: List[str] = []
-        for keyword_list in categories.values():
-            keywords.extend(keyword_list)
-
-        return {
-            "keywords": keywords,
-            "categories": categories,
-            "requirements": {"total_images": 100000},
-        }
-
-    # ------------------------------------------------------------------ #
-    #  Chunked parsing for large documents                                 #
-    # ------------------------------------------------------------------ #
 
     def _chunk_document(self, content: str, chunk_size: int = MAX_CONTEXT_LENGTH) -> List[str]:
         """Split document content into chunks of specified size."""
@@ -645,17 +591,11 @@ class DocumentParser:
             all_results = []
             for i, chunk in enumerate(chunks):
                 logger.info(f"Processing chunk {i+1}/{len(chunks)}")
-                try:
-                    result = self._parse_with_llm(
-                        chunk, has_image_analysis=has_image_analysis,
-                        client=parsing_client,
-                    )
-                    all_results.append(result)
-                except Exception as e:
-                    logger.warning(f"Failed to process chunk {i+1}: {e}")
-                    # Add fallback result for this chunk
-                    all_results.append(self._fallback_parse(chunk))
-            
+                all_results.append(self._parse_with_llm(
+                    chunk, has_image_analysis=has_image_analysis,
+                    client=parsing_client,
+                ))
+
             # Merge results from all chunks
             merged_result = self._merge_results(all_results)
             logger.info(
@@ -853,7 +793,7 @@ class DocumentParser:
         if start != -1 and end > start:
             candidates.append(section[start: end + 1])
         # Fallback strategy: match JSON wrapped in a code block
-        match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
+        match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", section)
         if match:
             candidates.append(match.group(1))
 

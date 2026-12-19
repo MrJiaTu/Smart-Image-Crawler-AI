@@ -11,20 +11,30 @@ import os
 import time
 import logging
 import requests
-from typing import List, Dict, Optional, Tuple
+from typing import AbstractSet, Callable, List, Dict, Tuple
 from pathlib import Path
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Lock
 from abc import ABC, abstractmethod
+
+from PIL import Image
 
 from storage import get_storage
 
 logger = logging.getLogger(__name__)
 
 
+class _DownloadStopped(Exception):
+    """Internal control signal for interruptible throttling."""
+
+
 class BaseDownloader(ABC):
     """Abstract base class for all platform downloaders."""
+
+    MAX_PER_PAGE: int
+    should_stop: Callable[[], bool] | None = None
+    backup_ids: AbstractSet[str] = frozenset()
 
     # Image file extensions recognized as valid downloads
     IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'}
@@ -63,10 +73,6 @@ class BaseDownloader(ABC):
         self._last_download_time: float = 0
         self._rate_lock = Lock()
         self._hourly_limit_lock = Lock()
-
-        # Download statistics
-        self._download_count: int = 0
-        self._download_lock = Lock()
 
         logger.info(
             "[%s] Initialized: workers=%d, request_interval=%.1fs, "
@@ -122,18 +128,8 @@ class BaseDownloader(ABC):
         ...
 
     @abstractmethod
-    def download_batch(self, query: str, total_images: int,
-                       per_page: int = None, orientation: str = None,
-                       size: str = None, use_concurrent: bool = True,
-                       category: str = None,
-                       global_downloaded_ids: set = None
-                       ) -> Tuple[int, List[str], int, int]:
-        """
-        Batch download images for a search query.
-
-        Returns:
-            (download_count, file_paths, duplicate_count, total_searched)
-        """
+    def _parse_page(self, data: Dict, per_page: int) -> Tuple[List[Dict], int]:
+        """Return photos and page count from the platform response."""
         ...
 
     # ------------------------------------------------------------------ #
@@ -154,15 +150,36 @@ class BaseDownloader(ABC):
             "last_update": None,
         }
 
-    def _save_progress(self) -> None:
-        """Write download progress to the storage backend."""
-        get_storage().save_platform_progress(
-            self.platform_name, self.progress
-        )
+    def _save_progress(self, new_ids: List[str]) -> None:
+        """Persist the cursor and this platform's successes, never filter-only IDs."""
+        self.progress["downloaded_ids"].extend(new_ids)
+        self.progress["last_update"] = datetime.now().isoformat()
+        storage = get_storage()
+        progress = self.progress
+        if storage.backend_name == "sqlite":
+            # The SQLite backend appends IDs, JSON requires the full snapshot.
+            progress = {**progress, "downloaded_ids": new_ids}
+        storage.save_platform_progress(self.platform_name, progress)
 
     # ------------------------------------------------------------------ #
     #  Common: rate limiting                                              #
     # ------------------------------------------------------------------ #
+
+    def _check_stop(self) -> None:
+        if self.should_stop and self.should_stop():
+            raise _DownloadStopped
+
+    def _sleep(self, seconds: float) -> None:
+        """Poll the controller during long waits, always on the caller thread."""
+        if not self.should_stop:
+            time.sleep(seconds)
+            return
+        while seconds > 0:
+            self._check_stop()
+            step = min(seconds, 0.25)
+            time.sleep(step)
+            seconds -= step
+        self._check_stop()
 
     def _rate_limit(self, is_download: bool = False) -> None:
         """Simple interval-based rate limiting (thread-safe)."""
@@ -172,13 +189,13 @@ class BaseDownloader(ABC):
                 elapsed = now - self._last_download_time
                 wait = self.min_download_interval - elapsed
                 if wait > 0:
-                    time.sleep(wait)
+                    self._sleep(wait)
                 self._last_download_time = time.time()
             else:
                 elapsed = now - self._last_request_time
                 wait = self.min_request_interval - elapsed
                 if wait > 0:
-                    time.sleep(wait)
+                    self._sleep(wait)
                 self._last_request_time = time.time()
 
     # ------------------------------------------------------------------ #
@@ -199,191 +216,141 @@ class BaseDownloader(ABC):
     # ------------------------------------------------------------------ #
 
     def download_image(self, url: str, filepath: str) -> bool:
-        """
-        Download a single image with rate limiting.
-
-        Returns:
-            True on success, False on failure.
-        """
-        tmp_filepath = filepath + ".tmp"
+        """Publish only a fully decodable image. The scheduler throttles starts."""
+        tmp = Path(filepath + ".tmp")
         try:
-            self._rate_limit(is_download=True)
-            resp = self.session.get(url, stream=True, timeout=30)
-            resp.raise_for_status()
+            # API credentials are for searches, not for the image CDN.
+            with self.session.get(url, stream=True, timeout=30,
+                                  headers={"Authorization": None}) as resp:
+                resp.raise_for_status()
+                with tmp.open("wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        f.write(chunk)
 
-            with open(tmp_filepath, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    f.write(chunk)
-
-            os.replace(tmp_filepath, filepath)
-
-            with self._download_lock:
-                self._download_count += 1
-
+            with Image.open(tmp) as image:
+                image.verify()
+            # verify() alone doesn't read JPEG pixel data.
+            with Image.open(tmp) as image:
+                image.load()
+            os.replace(tmp, filepath)
             return True
-
         except Exception as e:
             logger.warning("[%s] Download failed: %s", self.platform_name, e)
-            if os.path.exists(tmp_filepath):
-                os.remove(tmp_filepath)
+            tmp.unlink(missing_ok=True)
             return False
 
-    def _download_single_image(
-        self, photo: Dict, total_images: int, save_dir: Path
-    ) -> Tuple[Optional[str], bool]:
-        """
-        Download one image (designed for thread-pool usage).
-
-        Returns:
-            (file_path_or_None, is_new_download)
-        """
-        photo_id = self.get_photo_id(photo)
-        image_url = self.get_download_url(photo)
-        filename = f"{photo_id}.jpg"
-        filepath = str(save_dir / filename)
-
-        # Skip if already on disk
-        if os.path.exists(filepath):
-            logger.debug("[%s] Skip existing: %s", self.platform_name, filename)
-            return filepath, False
-
-        if self.download_image(image_url, filepath):
-            with self._download_lock:
-                current = self._download_count
-            logger.info("[%s] [%d/%d] Downloaded: %s",
-                        self.platform_name, current, total_images, filename)
-            return filepath, True
-
-        return None, False
-
-    # ------------------------------------------------------------------ #
-    #  Common: concurrent batch download helper                           #
-    # ------------------------------------------------------------------ #
-
-    def _run_concurrent_download(
-        self,
-        photos: List[Dict],
-        total_images: int,
-        save_dir: Path,
-        downloaded_ids: set,
-        page: int,
-    ) -> Tuple[int, List[str], int]:
-        """
-        Download a list of photos concurrently.
-
-        Returns:
-            (new_downloaded, file_paths, duplicates)
-        """
-        downloaded = 0
-        files: List[str] = []
-        duplicates = 0
-
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = {
-                executor.submit(
-                    self._download_single_image, photo, total_images, save_dir
-                ): photo
-                for photo in photos
-            }
-
-            for future in as_completed(futures):
-                photo = futures[future]
-                photo_id = self.get_photo_id(photo)
+    def _download_page(
+        self, candidates: List[Dict], limit: int, save_dir: Path,
+        size: str, workers: int,
+    ) -> Tuple[List[str], bool, bool]:
+        """Return new files, whether candidates remain, and whether stopped."""
+        files = []
+        pending = {}
+        submitted = 0
+        stopped = False
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                # Reserve one slot for every in-flight image. A failure frees
+                # its slot for another candidate from the same page.
                 try:
-                    filepath, is_new = future.result()
-                    if filepath:
-                        downloaded_ids.add(photo_id)
-                        files.append(filepath)
-                        if is_new:
-                            downloaded += 1
-                        else:
-                            duplicates += 1
-                except Exception as e:
-                    logger.error("[%s] Download exception: %s",
-                                 self.platform_name, e)
+                    while (not stopped and submitted < len(candidates)
+                           and len(pending) < min(workers, limit - len(files))):
+                        self._check_stop()
+                        self._rate_limit(is_download=True)
+                        photo = candidates[submitted]
+                        path = str(save_dir / f"{self.get_photo_id(photo)}.jpg")
+                        url = self.get_download_url(photo, size)
+                        pending[pool.submit(self.download_image, url, path)] = path
+                        submitted += 1
+                except _DownloadStopped:
+                    stopped = True
 
-        return downloaded, files, duplicates
+                if not pending:
+                    break
+                timeout = 0.25 if self.should_stop and not stopped else None
+                done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                if not done and self.should_stop:
+                    stopped = self.should_stop()
+                for future in done:
+                    path = pending.pop(future)
+                    if future.result():
+                        files.append(path)
+                        logger.info("[%s] Downloaded: %s", self.platform_name, path)
 
-    def _run_serial_download(
-        self,
-        photos: List[Dict],
-        total_images: int,
-        save_dir: Path,
-        downloaded_ids: set,
-        current_downloaded: int,
-        size: str = None,
-    ) -> Tuple[int, List[str], int]:
-        """
-        Download a list of photos serially.
+        return files, submitted < len(candidates), stopped
 
-        Returns:
-            (new_downloaded, file_paths, duplicates)
-        """
-        downloaded = 0
-        files: List[str] = []
-        duplicates = 0
+    def download_batch(
+        self, query: str, total_images: int, per_page: int = None,
+        orientation: str = None, size: str = None,
+        use_concurrent: bool = True, category: str = None,
+        global_downloaded_ids: set = None,
+    ) -> Tuple[int, List[str], int, int]:
+        """Download at most total_images new files, retaining a resumable page."""
+        save_dir = self.output_dir / category if category else self.output_dir
+        save_dir.mkdir(parents=True, exist_ok=True)
+        per_page = min(per_page or self.MAX_PER_PAGE, self.MAX_PER_PAGE)
+        workers = self.max_workers if use_concurrent else 1
 
-        for photo in photos:
-            if current_downloaded + downloaded >= total_images:
-                break
+        # A change of search parameters resets the cursor, not the ID ledger.
+        cursor = {"query": query, "per_page": per_page, "orientation": orientation}
+        if any(self.progress.get(k, v) != v for k, v in cursor.items()):
+            self.progress["page"] = 1
+        self.progress.update(cursor)
+        page = self.progress["page"]
+        known = set(self.progress["downloaded_ids"])
+        excluded = global_downloaded_ids or set()
+        files = []
+        duplicates = searched = 0
+        logger.info("[%s] Searching: %s, target: %d", self.platform_name, query, total_images)
 
-            photo_id = self.get_photo_id(photo)
-            image_url = self.get_download_url(photo, size)
-            filename = f"{photo_id}.jpg"
-            filepath = str(save_dir / filename)
+        try:
+            while len(files) < total_images:
+                self._check_stop()
+                try:
+                    data = self.search_photos(query, page, per_page, orientation=orientation)
+                except (RuntimeError, requests.RequestException) as exc:
+                    logger.error("[%s] Search failed: %s", self.platform_name, exc)
+                    break
+                results, pages = self._parse_page(data, per_page)
+                if not results:
+                    break
 
-            if os.path.exists(filepath):
-                logger.debug("[%s] Skip: %s (exists)", self.platform_name, filename)
-                downloaded_ids.add(photo_id)
-                files.append(filepath)
-                duplicates += 1
-                continue
+                searched += len(results)
+                candidates = []
+                for photo in results:
+                    pid = self.get_photo_id(photo)
+                    if not pid:
+                        continue
+                    if (pid in known or pid in excluded or pid in self.backup_ids
+                            or (save_dir / f"{pid}.jpg").exists()):
+                        duplicates += 1
+                        continue
+                    known.add(pid)
+                    candidates.append(photo)
 
-            logger.info("[%s] [%d/%d] Download: %s",
-                        self.platform_name,
-                        current_downloaded + downloaded + 1,
-                        total_images, filename)
+                new_files, partial, stopped = self._download_page(
+                    candidates, total_images - len(files), save_dir, size, workers,
+                )
+                files.extend(new_files)
+                # Re-fetch a partially consumed page on resume. The platform
+                # ledger skips completed images without storing expiring URLs.
+                if not partial:
+                    page += 1
+                self.progress["page"] = page
+                self.progress["total_downloaded"] = len(files)
+                self._save_progress([Path(f).stem for f in new_files])
+                if stopped or len(files) >= total_images or page > pages:
+                    break
+                if not candidates:
+                    logger.info("[%s] Duplicate page, skipping keyword.", self.platform_name)
+                    break
+                self._sleep(0.5)
+        except _DownloadStopped:
+            logger.info("[%s] Download stopped", self.platform_name)
 
-            if self.download_image(image_url, filepath):
-                downloaded_ids.add(photo_id)
-                downloaded += 1
-                files.append(filepath)
-
-            time.sleep(0.1)
-
-        return downloaded, files, duplicates
-
-    # ------------------------------------------------------------------ #
-    #  Common: progress update helpers                                    #
-    # ------------------------------------------------------------------ #
-
-    def _update_progress(self, downloaded_ids: set, downloaded: int, page: int) -> None:
-        """Update in-memory progress dict and flush to disk."""
-        self.progress["downloaded_ids"] = list(downloaded_ids)
-        self.progress["total_downloaded"] = downloaded
-        self.progress["page"] = page
-        self.progress["last_update"] = datetime.now().isoformat()
-        self._save_progress()
-
-    def _reset_progress_for_query(self, query: str) -> None:
-        """Reset progress when the search query changes."""
-        if self.progress.get("query") != query:
-            self.progress = {
-                "query": query,
-                "page": 1,
-                "downloaded_ids": [],
-                "total_downloaded": 0,
-                "last_update": None,
-            }
-
-    def _cleanup_progress_on_complete(self, total_images: int, downloaded: int) -> None:
-        """Remove progress metadata once the target is fully reached.
-
-        Downloaded IDs are kept in the backend (append-only history) so
-        deduplication stays intact across keywords and restarts.
-        """
-        if downloaded >= total_images:
-            get_storage().remove_platform_progress(self.platform_name)
+        logger.info("[%s] Done: %d downloaded, %d duplicates, %d searched",
+                    self.platform_name, len(files), duplicates, searched)
+        return len(files), files, duplicates, searched
 
     # ------------------------------------------------------------------ #
     #  Common: session lifecycle                                          #

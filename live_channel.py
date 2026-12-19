@@ -9,10 +9,10 @@ iteration boundaries.
 """
 
 import logging
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from pathlib import Path
 from datetime import datetime
-from threading import Lock
+from threading import Event, Lock
 
 from config import CONFIG
 from storage import get_storage
@@ -27,6 +27,9 @@ class LiveChannel:
         self.kb_dir = Path(knowledge_base_dir or CONFIG.knowledge_base_dir)
         self.kb_dir.mkdir(parents=True, exist_ok=True)
         self._lock = Lock()
+        # Wake the consumer during a pause or an interruptible quota wait.
+        self.wakeup = Event()
+        self.wakeup.set()  # read persisted instructions once on startup
 
     # ------------------------------------------------------------------ #
     #  Persistence helpers                                                 #
@@ -71,21 +74,26 @@ class LiveChannel:
                 "status": "pending",
             })
             self._save(items)
+            self.wakeup.set()
 
         logger.info("[LiveChannel] Instruction #%d received (%s): %s",
                     next_id, source, text[:80])
         return next_id
 
-    def drain_pending(self) -> List[Dict]:
+    def drain_pending(self, match: Callable[[str], bool] | None = None) -> List[Dict]:
         """
-        Take out all pending instructions and mark them consumed.
+        Take out matching pending instructions and mark them consumed.
 
         Returns:
             List of instruction dicts that were pending.
         """
         with self._lock:
             items = self._load()
-            pending = [i for i in items if i.get("status") == "pending"]
+            pending = [
+                i for i in items if i.get("status") == "pending"
+                and (match is None or match(i.get("text", "")))
+            ]
+            self.wakeup.clear()
             if not pending:
                 return []
 
