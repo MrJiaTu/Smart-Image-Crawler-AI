@@ -148,6 +148,7 @@ class SystemConfig:
     enable_full_review: bool = False
     eval_max_pixels: int = 1800
     eval_max_concurrent: int = 3
+    review_queue_capacity: int = 32
     # Max output tokens per image evaluation: the evaluation JSON contains
     # long text fields (comments/image_content); too small a value truncates
     # the output, breaks JSON parsing and requires a retry
@@ -328,6 +329,9 @@ def load_config_from_env():
     CONFIG.duplicate_rate_threshold = _get_env_float("DUPLICATE_RATE_THRESHOLD", CONFIG.duplicate_rate_threshold)
     CONFIG.eval_max_pixels = _get_env_int("EVAL_MAX_PIXELS", CONFIG.eval_max_pixels)
     CONFIG.eval_max_concurrent = _get_env_int("EVAL_MAX_CONCURRENT", CONFIG.eval_max_concurrent)
+    CONFIG.review_queue_capacity = max(
+        1, _get_env_int("REVIEW_QUEUE_CAPACITY", CONFIG.review_queue_capacity)
+    )
     CONFIG.eval_max_tokens = _get_env_int("EVAL_MAX_TOKENS", CONFIG.eval_max_tokens)
     CONFIG.pending_review_flush_threshold = _get_env_int(
         "PENDING_REVIEW_FLUSH_THRESHOLD",

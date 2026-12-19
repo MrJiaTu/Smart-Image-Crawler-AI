@@ -186,6 +186,7 @@ async function refreshState() {
     kv.innerHTML =
       '<b>迭代:</b> ' + s.iteration +
       ' &nbsp; <b>待处理指令:</b> ' + s.pending_instructions +
+      ' &nbsp; <b>待完成抽检:</b> ' + s.pending_samples +
       ' &nbsp; <b>参考图:</b> ' + (s.reference_count || 0) +
       ' &nbsp; <b>审核模式:</b> ' + reviewModeText(s) +
       '<br><b>已暂停下载分类:</b> ' +

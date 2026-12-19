@@ -13,7 +13,10 @@ import logging
 import requests
 from typing import AbstractSet, Callable, List, Dict, Tuple
 from pathlib import Path
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Lock
 from abc import ABC, abstractmethod
@@ -29,10 +32,81 @@ class _DownloadStopped(Exception):
     """Internal control signal for interruptible throttling."""
 
 
+def _retry_delay(header: str, now: float) -> float:
+    """Support both HTTP Retry-After formats and avoid tight retries."""
+    value = header.strip()
+    if value.isascii() and value.isdigit():
+        return max(1, float(value))
+    try:
+        return max(1, parsedate_to_datetime(value).timestamp() - now)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 60
+
+
+@dataclass
+class _SearchKey:
+    authorization: str = field(repr=False)
+    timestamps: deque = field(default_factory=deque)
+    cooldown_until: float = 0
+    server_remaining: int | None = None
+    reset_at: float = 0
+
+    def capacity(self, now: float, limit: int) -> tuple[int, float]:
+        """Read the sliding window and any stricter provider limits."""
+        used = sum(t > now - 3600 for t in self.timestamps)
+        remaining = max(0, limit - used)
+        ready_at = self.cooldown_until
+        if used >= limit > 0:
+            ready_at = max(ready_at, self.timestamps[-limit] + 3600)
+        if self.server_remaining is not None and now < self.reset_at:
+            remaining = min(remaining, self.server_remaining)
+            if self.server_remaining == 0:
+                ready_at = max(ready_at, self.reset_at)
+        return (remaining if ready_at <= now else 0), ready_at
+
+    def reserve(self, now: float) -> None:
+        while self.timestamps and self.timestamps[0] <= now - 3600:
+            self.timestamps.popleft()
+        self.timestamps.append(now)
+        if self.server_remaining is not None and now < self.reset_at:
+            self.server_remaining -= 1
+
+    def observe(self, response: requests.Response, now: float) -> bool:
+        """Apply server hints even on the last attempt. Return whether to retry."""
+        headers = response.headers
+        status = response.status_code
+        retry_after = headers.get("Retry-After", "").strip()
+        remaining = headers.get("X-Ratelimit-Remaining", "").strip()
+        reset = headers.get("X-Ratelimit-Reset", "").strip()
+        reset_at = float(reset) if reset.isdecimal() else 0
+        quota_signal = bool(retry_after) or remaining == "0"
+        retry = status == 429 or (status == 403 and quota_signal)
+        if status in (401, 403) and not retry:
+            self.cooldown_until = float("inf")
+            raise RuntimeError(f"Search permission denied (HTTP {status})")
+        if retry:
+            until = now + _retry_delay(retry_after, now)
+            if reset_at > now and not retry_after:
+                until = reset_at
+            elif not remaining:
+                until = max(until, reset_at)
+            self.cooldown_until = max(self.cooldown_until, until)
+        if remaining.isdecimal():
+            self.server_remaining = int(remaining)
+            if reset_at > now:
+                self.reset_at = reset_at
+            elif self.reset_at <= now:
+                self.reset_at = self.cooldown_until if retry else now + 3600
+        return retry
+
+
 class BaseDownloader(ABC):
     """Abstract base class for all platform downloaders."""
 
     MAX_PER_PAGE: int
+    MAX_SEARCH_ATTEMPTS = 3
+    MAX_QUOTA_WAIT = 120
+    min_key_interval = 0.0
     should_stop: Callable[[], bool] | None = None
     backup_ids: AbstractSet[str] = frozenset()
 
@@ -66,10 +140,11 @@ class BaseDownloader(ABC):
 
         # HTTP session for connection reuse
         self.session = requests.Session()
-        self._setup_session_headers()
+        auth = self._setup_session_headers()
+        self._keys = [_SearchKey(value) for value in dict.fromkeys(auth) if value]
 
         # Rate limiting state
-        self._last_request_time: float = 0
+        self._last_request_time: float | None = None
         self._last_download_time: float = 0
         self._rate_lock = Lock()
         self._hourly_limit_lock = Lock()
@@ -93,8 +168,8 @@ class BaseDownloader(ABC):
         ...
 
     @abstractmethod
-    def _setup_session_headers(self) -> None:
-        """Set platform-specific HTTP headers on self.session."""
+    def _setup_session_headers(self) -> List[str]:
+        """Set common headers and return the search authorization values."""
         ...
 
     @abstractmethod
@@ -115,16 +190,6 @@ class BaseDownloader(ABC):
     @abstractmethod
     def get_photo_description(self, photo: Dict) -> str:
         """Extract a human-readable description from a search result dict."""
-        ...
-
-    @abstractmethod
-    def _hourly_rate_limit(self) -> None:
-        """Enforce hourly request quota. Platform-specific implementation."""
-        ...
-
-    @abstractmethod
-    def get_hourly_requests_remaining(self) -> int:
-        """Return how many API requests remain in the current hour."""
         ...
 
     @abstractmethod
@@ -174,29 +239,85 @@ class BaseDownloader(ABC):
         if not self.should_stop:
             time.sleep(seconds)
             return
+        deadline = time.time() + seconds
         while seconds > 0:
+            # The controller may block here while paused. Include that time
+            # in the delay and keep a finite budget if the clock stands still.
             self._check_stop()
+            seconds = min(seconds, deadline - time.time())
+            if seconds <= 0:
+                return
             step = min(seconds, 0.25)
             time.sleep(step)
             seconds -= step
         self._check_stop()
 
-    def _rate_limit(self, is_download: bool = False) -> None:
-        """Simple interval-based rate limiting (thread-safe)."""
+    def _throttle_download(self) -> None:
         with self._rate_lock:
+            delay = self.min_download_interval - (time.time() - self._last_download_time)
+            if delay > 0:
+                self._sleep(delay)
+            self._last_download_time = time.time()
+
+    def get_hourly_requests_remaining(self, *, ready_only: bool = False) -> int:
+        """Read quota without reserving it, optionally excluding paced keys."""
+        with self._hourly_limit_lock:
             now = time.time()
-            if is_download:
-                elapsed = now - self._last_download_time
-                wait = self.min_download_interval - elapsed
-                if wait > 0:
-                    self._sleep(wait)
-                self._last_download_time = time.time()
-            else:
-                elapsed = now - self._last_request_time
-                wait = self.min_request_interval - elapsed
-                if wait > 0:
-                    self._sleep(wait)
-                self._last_request_time = time.time()
+            if (ready_only and self._last_request_time is not None
+                    and self._last_request_time + self.min_request_interval > now):
+                return 0
+            return sum(
+                key.capacity(now, self.max_requests_per_hour)[0] for key in self._keys
+                if not ready_only or not key.timestamps
+                or key.timestamps[-1] + self.min_key_interval <= now
+            )
+
+    def _reserve_search(self, retrying: bool = False) -> _SearchKey:
+        """Choose and charge one key atomically. Never sleep with the lock held."""
+        for check in range(2):
+            self._check_stop()
+            with self._hourly_limit_lock:
+                now = time.time()
+                earliest = (self._last_request_time + self.min_request_interval
+                            if self._last_request_time is not None else now)
+                if self.max_requests_per_hour <= 0:
+                    raise RuntimeError("No hourly search budget configured")
+                next_ready = float("inf")
+                has_quota = False
+                for i, key in enumerate(self._keys):
+                    available, ready_at = key.capacity(now, self.max_requests_per_hour)
+                    if available:
+                        has_quota = True
+                    if key.timestamps:
+                        ready_at = max(ready_at, key.timestamps[-1] + self.min_key_interval)
+                    if available and max(earliest, ready_at) <= now:
+                        key.reserve(now)
+                        self._last_request_time = now
+                        self._keys.append(self._keys.pop(i))
+                        return key
+                    next_ready = min(next_ready, ready_at)
+                if not self._keys and earliest <= now:
+                    raise RuntimeError(f"{self.platform_name} API key not configured")
+                delay = max(earliest, next_ready if self._keys else now) - now
+
+            # Ordinary pacing of a usable key may exceed the retry budget.
+            if check or ((retrying or not has_quota) and delay > self.MAX_QUOTA_WAIT):
+                raise RuntimeError(f"{self.platform_name} search quota unavailable")
+            logger.info("[%s] Next search slot in %.1fs", self.platform_name, delay)
+            self._sleep(delay)
+
+    def _search(self, url: str, params: Dict) -> Dict:
+        for attempt in range(self.MAX_SEARCH_ATTEMPTS):
+            key = self._reserve_search(retrying=attempt > 0)
+            response = self.session.get(
+                url, params=params, timeout=15, headers={"Authorization": key.authorization},
+            )
+            with self._hourly_limit_lock:
+                retry = key.observe(response, time.time())
+            if not retry:
+                response.raise_for_status()
+                return response.json()
+        raise RuntimeError(f"{self.platform_name} search retry limit reached")
 
     # ------------------------------------------------------------------ #
     #  Common: filename sanitisation                                      #
@@ -256,7 +377,7 @@ class BaseDownloader(ABC):
                     while (not stopped and submitted < len(candidates)
                            and len(pending) < min(workers, limit - len(files))):
                         self._check_stop()
-                        self._rate_limit(is_download=True)
+                        self._throttle_download()
                         photo = candidates[submitted]
                         path = str(save_dir / f"{self.get_photo_id(photo)}.jpg")
                         url = self.get_download_url(photo, size)

@@ -50,6 +50,9 @@ class ProgressManager:
         self.target_overrides: Dict[str, int] = {}
         self.document_targets: Dict[str, int] = {}
         self.total_override: int | None = None
+        self.pending_samples: Dict[str, tuple[str, str]] = {}
+        # The last in-flight score can finish after stop but before feedback.
+        self.feedback_pending = False
 
         # Categories whose downloads are temporarily paused via the
         # live console; persisted with progress so restarts keep them paused.
@@ -82,6 +85,8 @@ class ProgressManager:
             "target_overrides": self.target_overrides,
             "document_targets": self.document_targets,
             "total_override": self.total_override,
+            "pending_samples": self.pending_samples,
+            "feedback_pending": self.feedback_pending,
             "paused_categories": sorted(self.paused_categories),
             "paused_review_categories": sorted(self.paused_review_categories),
             "requirement_criteria": self.requirement_criteria,
@@ -119,6 +124,14 @@ class ProgressManager:
             self.keyword_duplicate_rates = data.get("keyword_duplicate_rates", {})
             self.target_overrides = data.get("target_overrides", {})
             self.document_targets = data.get("document_targets", {})
+            pending = data.get("pending_samples", {})
+            self.pending_samples = {}
+            if isinstance(pending, dict):
+                for name, entry in pending.items():
+                    if (isinstance(entry, (tuple, list)) and len(entry) == 2
+                            and all(isinstance(part, str) for part in entry)):
+                        self.pending_samples[name] = tuple(entry)
+            self.feedback_pending = data.get("feedback_pending", False)
             if self.total_override is None:
                 self.total_override = data.get("total_override")
             self.paused_categories = set(data.get("paused_categories", []))

@@ -36,6 +36,7 @@ from progress_manager import (
 )
 from keyword_manager import KeywordManager
 from review_orchestrator import ReviewOrchestrator
+from review_pipeline import ReviewPipeline
 
 # Live human-in-the-loop channel
 from live_channel import LiveChannel
@@ -246,6 +247,8 @@ class SmartImageCrawler:
         pm.document_targets = {}
         pm.paused_categories = set()
         pm.paused_review_categories = set()
+        pm.pending_samples = {}
+        pm.feedback_pending = False
         pm.requirement_criteria = ""
         pm.requirement_fingerprint = ""
         pm.current_iteration = 0
@@ -694,6 +697,9 @@ class SmartImageCrawler:
                 if old_name in paused:
                     paused.remove(old_name)
                     paused.add(new_name)
+            for name, (category, keyword) in pm.pending_samples.items():
+                if category == old_name:
+                    pm.pending_samples[name] = (new_name, keyword)
             if old_name in self.category_downloaded_ids:
                 self.category_downloaded_ids.setdefault(new_name, set()).update(
                     self.category_downloaded_ids.pop(old_name)
@@ -736,6 +742,18 @@ class SmartImageCrawler:
         logger.info("[Step 2] Starting iteration loop")
         logger.info("Category targets:\n%s", self.progress_manager.get_category_progress())
         logger.info("  Total target: %d", self.progress_manager.total_target)
+
+        # A stopped task may already be at its download target. Finish its
+        # sampled work even if no further download iterations are needed.
+        pm = self.progress_manager
+        if pm.pending_samples or pm.feedback_pending:
+            with self._review_pipeline() as reviews:
+                reviews.restore()
+            if self._stop_requested:
+                return
+            self.feedback_loop.evaluate_and_update(self.keyword_mapping)
+            pm.feedback_pending = False
+            self._save_progress()
 
         keywords = initial_keywords
         while True:
@@ -833,6 +851,8 @@ class SmartImageCrawler:
                 and self._should_continue_by_category()[0]
             )
             feedback_result = self._execute_feedback_cycle(expand=more)
+            if feedback_result:
+                self.progress_manager.feedback_pending = False
 
             # Keyword quality statistics are already written inside the
             # feedback loop (evaluate_and_update) to the knowledge base as
@@ -1076,6 +1096,7 @@ class SmartImageCrawler:
                 "paused": not self._pause_event.is_set(),
                 "stop_requested": self._stop_requested,
                 "pending_instructions": self.live_channel.pending_count(),
+                "pending_samples": len(self.progress_manager.pending_samples),
                 "current_keywords": list(self._current_keywords),
                 "category_progress":
                     self.progress_manager.get_category_progress(),
@@ -1161,10 +1182,21 @@ class SmartImageCrawler:
     #  Download execution                                                  #
     # ------------------------------------------------------------------ #
 
+    def _review_pipeline(self) -> ReviewPipeline:
+        return ReviewPipeline(
+            self.evaluator, self.progress_manager, self._queue_low_quality,
+        )
+
     def _execute_download_iteration(
         self, keywords: List[str],
     ) -> Tuple[int, List[str]]:
-        """Execute one download iteration across platforms and keywords."""
+        """Finish scoring before the feedback cycle sees this iteration."""
+        with self._review_pipeline() as reviews:
+            return self._download_keywords(keywords, reviews)
+
+    def _download_keywords(
+        self, keywords: List[str], reviews: ReviewPipeline,
+    ) -> Tuple[int, List[str]]:
         logger.info("Executing download, keywords: %s...", keywords[:3])
         logger.info("Per-keyword target: %d", CONFIG.images_per_keyword)
 
@@ -1178,113 +1210,122 @@ class SmartImageCrawler:
         logger.info("Using platforms: %s", ", ".join(available_platforms))
         completed_keywords = 0
 
-        for i, platform in enumerate(available_platforms):
-            if self._stop_requested:
+        for index, keyword in enumerate(keywords):
+            if self._control_checkpoint(fast_only=True) or reviews.wait_for_space():
                 break
+            if reviews.pump():
+                break
+            reviews.flush()
+            self._flush_pending_deletions_if_needed()
 
-            for keyword in keywords[i::len(available_platforms)]:
-                # Lightweight live checkpoint: criteria/stop/pause apply
-                # instantly between keywords; other actions are deferred
-                if self._control_checkpoint(fast_only=True):
-                    break
+            offset = index % len(available_platforms)
+            platform = available_platforms[offset]
+            category = self.keyword_manager.keyword_to_category.get(
+                keyword.lower()
+            )
+            if not category or category == "uncategorized":
+                logger.info("[%s] Skip: %s (no category)", platform, keyword)
+                continue
 
-                # Mid-iteration deletion flush: per-keyword evaluations
-                # keep queuing low-quality images and a single iteration
-                # can run for tens of minutes, so flush here as well
-                # instead of waiting for the iteration to finish
-                self._flush_pending_deletions_if_needed()
+            # Category paused live from the page: takes effect per keyword instantly, no search is issued
+            if category in self.progress_manager.paused_categories:
+                logger.info("[%s] Skip: %s (%s download paused)",
+                            platform, keyword, category)
+                continue
 
-                category = self.keyword_manager.keyword_to_category.get(
-                    keyword.lower()
+            if self.knowledge_base.get_keyword_effectiveness(keyword) == "poor":
+                logger.info("[%s] Skip: %s (poor)", platform, keyword)
+                continue
+
+            cat_data = self.progress_manager.category_download_counts.get(
+                category, {"total": 0, "keywords": {}}
+            )
+            current_count = cat_data.get("total", 0)
+            cat_target = self.progress_manager._target_of(category)
+            budget = min(CONFIG.images_per_keyword, self.progress_manager.remaining_for(category))
+            if budget <= 0:
+                logger.info("[%s] Skip: %s (%s reached target)",
+                            platform, keyword, category)
+                continue
+
+            platform = self.downloader.select_search_platform(available_platforms, offset)
+            dl = self.downloader.get_downloader(platform)
+            logger.info("[%s] Searching: %s", platform, keyword)
+            logger.info("  Category: %s (%d/%d)", category, current_count, cat_target)
+            dl.should_stop = reviews.pump
+            try:
+                downloaded, files, duplicate_count, total_searched = dl.download_batch(
+                    keyword, budget,
+                    category=category,
+                    global_downloaded_ids=self.global_downloaded_ids,
                 )
-                if not category or category == "uncategorized":
-                    logger.info("[%s] Skip: %s (no category)", platform, keyword)
-                    continue
+            except Exception as e:
+                logger.error("Download failed: %s", e)
+                continue
+            finally:
+                dl.should_stop = self._download_should_stop
 
-                # Category paused live from the page: takes effect per keyword instantly, no search is issued
-                if category in self.progress_manager.paused_categories:
-                    logger.info("[%s] Skip: %s (%s download paused)",
-                                platform, keyword, category)
-                    continue
+            total_downloaded += downloaded
+            all_downloaded_files.extend(files)
 
-                if self.knowledge_base.get_keyword_effectiveness(keyword) == "poor":
-                    logger.info("[%s] Skip: %s (poor)", platform, keyword)
-                    continue
+            # Update shared state under lock
+            with self._id_lock:
+                for fpath in files:
+                    fid = Path(fpath).stem
+                    if fid:
+                        self.global_downloaded_ids.add(fid)
+                if category not in self.category_downloaded_ids:
+                    self.category_downloaded_ids[category] = set()
+                cat_new = 0
+                for fpath in files:
+                    fid = Path(fpath).stem
+                    if fid and fid not in self.category_downloaded_ids[category]:
+                        self.category_downloaded_ids[category].add(fid)
+                        cat_new += 1
 
-                cat_data = self.progress_manager.category_download_counts.get(
-                    category, {"total": 0, "keywords": {}}
-                )
-                current_count = cat_data.get("total", 0)
-                cat_target = self.progress_manager._target_of(category)
-                budget = min(CONFIG.images_per_keyword, self.progress_manager.remaining_for(category))
-                if budget <= 0:
-                    logger.info("[%s] Skip: %s (%s reached target)",
-                                platform, keyword, category)
-                    continue
+            self.keyword_manager.update_keyword_duplicate_rate(
+                keyword, downloaded, duplicate_count, total_searched
+            )
+            self.keyword_manager.add_used_keyword(keyword)
+            self.progress_manager.update_category_count(
+                category, keyword, cat_new
+            )
 
-                logger.info("[%s] Searching: %s", platform, keyword)
-                logger.info("  Category: %s (%d/%d)",
-                            category, current_count, cat_target)
+            if keyword not in self.keyword_mapping:
+                self.keyword_mapping[keyword] = []
+            self.keyword_mapping[keyword].extend(
+                [Path(f).name for f in files]
+            )
 
-                try:
-                    dl = self.downloader.get_downloader(platform)
-                    dl.should_stop = self._download_should_stop
-                    downloaded, files, duplicate_count, total_searched = \
-                        dl.download_batch(
-                            keyword, budget,
-                            category=category,
-                            global_downloaded_ids=self.global_downloaded_ids,
-                        )
+            if files:
+                self.progress_manager.feedback_pending = True
+                # A full review can target a different category. Preserve this
+                # batch's normal sample and let full review skip valid scores.
+                reviews.enqueue(self._sample_for_review(files), keyword, category)
+                if self.review_scope == "all" and not self._download_should_stop():
+                    reviews.drain()
+                    if not self._stop_requested and self.review_scope == "all":
+                        self._execute_quality_evaluation([])
 
-                    total_downloaded += downloaded
-                    all_downloaded_files.extend(files)
-
-                    # Update shared state under lock
-                    with self._id_lock:
-                        for fpath in files:
-                            fid = Path(fpath).stem
-                            if fid:
-                                self.global_downloaded_ids.add(fid)
-                        if category not in self.category_downloaded_ids:
-                            self.category_downloaded_ids[category] = set()
-                        cat_new = 0
-                        for fpath in files:
-                            fid = Path(fpath).stem
-                            if fid and fid not in self.category_downloaded_ids[category]:
-                                self.category_downloaded_ids[category].add(fid)
-                                cat_new += 1
-
-                    self.keyword_manager.update_keyword_duplicate_rate(
-                        keyword, downloaded, duplicate_count, total_searched
-                    )
-                    self.keyword_manager.add_used_keyword(keyword)
-                    self.progress_manager.update_category_count(
-                        category, keyword, cat_new
-                    )
-
-                    if keyword not in self.keyword_mapping:
-                        self.keyword_mapping[keyword] = []
-                    self.keyword_mapping[keyword].extend(
-                        [Path(f).name for f in files]
-                    )
-
-                    # Save progress periodically
-                    completed_keywords += 1
-                    if completed_keywords % CONFIG.progress_save_interval_keywords == 0:
-                        self._save_progress()
-
-                    # Run quality evaluation immediately after each keyword's downloads finish (per-keyword review)
-                    if files and not self._download_should_stop():
-                        self._execute_quality_evaluation(files)
-
-                except Exception as e:
-                    logger.error("Download failed: %s", e)
+            completed_keywords += 1
+            if completed_keywords % CONFIG.progress_save_interval_keywords == 0:
+                self._save_progress()
 
         return total_downloaded, all_downloaded_files
 
     # ------------------------------------------------------------------ #
     #  Quality evaluation                                                  #
     # ------------------------------------------------------------------ #
+
+    def _sample_for_review(self, files: List[str]) -> List[Path]:
+        """Skip paused categories and preserve earlier grades and keep decisions."""
+        paused = {c.lower() for c in self.progress_manager.paused_review_categories}
+        eligible = [
+            path for path in map(Path, files)
+            if path.is_file() and path.parent.name.lower() not in paused
+            and not is_valid_evaluation(self.evaluator.evaluations.get(path.name))
+        ]
+        return self.evaluator.stratified_sample(eligible, CONFIG.sample_ratio)
 
     def _execute_quality_evaluation(self, downloaded_files: List[str]):
         """Run quality evaluation on downloaded files.
@@ -1299,14 +1340,10 @@ class SmartImageCrawler:
             ENABLE_FULL_REVIEW=true; otherwise the request is skipped.
         """
         try:
-            # Categories whose review is paused via the live console:
-            # their images are skipped by both sampling and full reviews
-            review_paused_lower = {
-                c.lower()
-                for c in self.progress_manager.paused_review_categories
-            }
-
             if self.review_scope == "all":
+                review_paused_lower = {
+                    c.lower() for c in self.progress_manager.paused_review_categories
+                }
                 # One-shot full review: fall back to sampling immediately
                 # so later iterations do not repeat a full review
                 self.review_scope = "sample"
@@ -1351,15 +1388,7 @@ class SmartImageCrawler:
             else:
                 logger.info("[Step 3] Evaluating %d images...",
                             len(downloaded_files))
-                # Do not overwrite historical grades or a human keep decision
-                # when re-sampling the library after an empty download round.
-                existing = [
-                    path for path in map(Path, downloaded_files)
-                    if path.is_file()
-                    and path.parent.name.lower() not in review_paused_lower
-                    and not is_valid_evaluation(self.evaluator.evaluations.get(path.name))
-                ]
-                targets = self.evaluator.stratified_sample(existing, CONFIG.sample_ratio)
+                targets = self._sample_for_review(downloaded_files)
                 logger.info("Sampled %d images", len(targets))
 
             results = self.evaluator.evaluate_sample(

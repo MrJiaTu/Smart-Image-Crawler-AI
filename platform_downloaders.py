@@ -78,6 +78,21 @@ class MultiPlatformDownloader:
             )
         return self.downloaders[platform]
 
+    def select_search_platform(self, platforms: List[str], offset: int) -> str:
+        """Prefer a ready platform, then one with quota but a pacing delay."""
+        if len(platforms) == 1:
+            return platforms[0]
+        ordered = platforms[offset:] + platforms[:offset]
+        paced = None
+        for name in ordered:
+            downloader = self.get_downloader(name)
+            if downloader.get_hourly_requests_remaining(ready_only=True):
+                return name
+            if paced is None and downloader.get_hourly_requests_remaining():
+                paced = name
+        # When all are limited, the selected downloader enforces the cooldown.
+        return paced or ordered[0]
+
     def download_from_platform(
         self, platform: str, query: str, total_images: int,
         category: str = None, **kwargs,

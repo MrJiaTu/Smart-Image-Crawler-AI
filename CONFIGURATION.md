@@ -46,6 +46,14 @@ cp config_example.env config.env
 
 `IMAGES_PER_KEYWORD` 限制单个关键词在一批内的下载量，命令行 `--batch-size` 可覆盖此值。分类只差 1 张时，本批最多补 1 张。
 
+#### 搜索配额与抽检队列
+
+启用多个平台时，程序在有配额且能立即搜索的平台之间轮流分配关键词。遇到限流时，每页搜索最多发送 3 次请求，含首次请求。若重试或等待配额恢复需要超过 120 秒，程序会结束本次搜索并保留冷却时间。正常的请求间隔不受这个上限影响。`EVAL_MAX_RETRIES` 仅用于图片审核。
+
+下载下一批图片时，视觉模型可以同时抽检已下载的图片。`REVIEW_QUEUE_CAPACITY=32` 表示最多容纳 32 张样本，含正在审核的图片。例如 `EVAL_MAX_CONCURRENT=4` 时，若已有 4 张在审核、28 张在等待，下载端会等到有空位再继续。将 `REVIEW_QUEUE_CAPACITY` 设为 `1` 可让下载和抽检串行执行。
+
+每轮反馈前，程序会等本轮抽检完成。停止任务时，已发出的审核请求会结束并保存结果。继续同一任务时，程序先补齐未开始的抽检，再计算关键词评分。控制台的“待完成抽检”还包括当前批次尚未入队或结果尚未写入的样本，因此可能暂时高于队列容量。
+
 #### 低分图片与审核失败
 
 只有有效评分低于 `MIN_QUALITY_SCORE` 的图片才进入低分处理队列。队列达到 `PENDING_REVIEW_FLUSH_THRESHOLD` 或下载循环结束时，程序按下表处理。
@@ -66,6 +74,8 @@ cp config_example.env config.env
 | --- | --- |
 | `STORAGE_BACKEND` | `json`：历史文件布局（`.crawler_progress.json` / `.pexels_progress.json` / `knowledge_base/*.json` 等），简单直观，但文件会随下载量增长变得非常大，且每次保存都整体重写文件（产生 `.tmp`）；`sqlite`：单数据库文件 + WAL 日志，海量 ID 存于带索引的表中，推荐长时间大批量爬取使用 |
 | `STORAGE_SQLITE_FILE` | SQLite 数据库文件路径，留空则使用 `OUTPUT_DIR/crawler_data.db` |
+
+保存审核结果时，SQLite 只更新本批新增或变更的记录，JSON 仍保存完整快照。
 
 **数据迁移（仅支持 JSON → SQLite 单向）：**
 

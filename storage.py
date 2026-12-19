@@ -37,6 +37,9 @@ _PROGRESS_DOC = "crawler_progress"
 _PROGRESS_KV_FIELDS = (
     "keyword_mapping", "keyword_duplicate_rates", "keyword_to_category",
 )
+_PROGRESS_SPLIT_FIELDS = (
+    "effectiveness_history", "category_downloaded_ids", *_PROGRESS_KV_FIELDS,
+)
 # Legacy fields no longer consumed by ProgressManager; dropped on split
 _PROGRESS_LEGACY_FIELDS = ("keyword_status",)
 # Blob size (characters) above which an unsplit progress document is
@@ -142,11 +145,17 @@ class StorageBackend(ABC):
     def save_evaluations(self, evaluations: Dict) -> None:
         """Persist the evaluation map (upsert + drop removed entries)."""
 
-    def save_evaluation(self, filename: str, record: Dict) -> None:
-        """Upsert a single evaluation record (bulk-save fallback)."""
+    def save_evaluation_batch(self, records: Dict) -> None:
+        """Upsert the supplied filenames, preserving all other records."""
+        if not records:
+            return
         evaluations = self.load_evaluations()
-        evaluations[filename] = record
+        evaluations.update(records)
         self.save_evaluations(evaluations)
+
+    def save_evaluation(self, filename: str, record: Dict) -> None:
+        """Upsert a single evaluation record."""
+        self.save_evaluation_batch({filename: record})
 
     def delete_evaluation(self, filename: str) -> None:
         """Remove a single evaluation record (bulk-save fallback)."""
@@ -413,7 +422,11 @@ class SqliteStorageBackend(StorageBackend):
         except json.JSONDecodeError:
             logger.warning("Corrupt oversized crawler_progress blob, skipped")
             return
-        if not isinstance(doc, dict):
+        # Even after splitting, metadata alone can exceed the threshold.
+        # Splitting it again would clear the already populated child tables.
+        if not isinstance(doc, dict) or not any(
+            k in doc for k in _PROGRESS_SPLIT_FIELDS
+        ):
             return
         logger.info(
             "Splitting oversized crawler_progress blob (%.1f MB) into "
@@ -435,62 +448,69 @@ class SqliteStorageBackend(StorageBackend):
             field: doc.pop(field, {}) or {} for field in _PROGRESS_KV_FIELDS
         }
 
-        # Small remainder stays in the documents row
-        conn.execute(
-            "INSERT OR REPLACE INTO documents(name, data, updated_at) "
-            "VALUES (?, ?, ?)",
-            (_PROGRESS_DOC, json.dumps(doc, ensure_ascii=False), now),
-        )
-
-        # Per-iteration effectiveness snapshots (ordered)
-        conn.execute("DELETE FROM progress_history")
-        if history:
-            conn.executemany(
-                "INSERT INTO progress_history(data) VALUES (?)",
-                [(json.dumps(entry, ensure_ascii=False),)
-                 for entry in history],
-            )
-
-        # Per-category downloaded IDs; tolerates the legacy
-        # {"ids": [...]} wrapper written by old progress files
-        conn.execute("DELETE FROM progress_category_ids")
-        id_rows = []
-        for category, ids in category_ids.items():
-            if isinstance(ids, dict):
-                ids = ids.get("ids", [])
-            id_rows.extend((category, str(pid)) for pid in ids)
-        if id_rows:
-            conn.executemany(
-                "INSERT OR IGNORE INTO progress_category_ids"
-                "(category, photo_id) VALUES (?, ?)",
-                id_rows,
-            )
-
-        # Keyword-keyed maps (mapping / duplicate rates / category)
-        conn.execute(
-            "DELETE FROM progress_kv WHERE field IN ({})".format(
-                ",".join("?" * len(_PROGRESS_KV_FIELDS))
-            ),
-            _PROGRESS_KV_FIELDS,
-        )
-        kv_rows = [
-            (field, str(key), json.dumps(value, ensure_ascii=False))
-            for field, mapping in kv_fields.items()
-            for key, value in mapping.items()
-        ]
-        if kv_rows:
-            conn.executemany(
-                "INSERT OR REPLACE INTO progress_kv(field, key, value) "
+        # A failed serialization or SQL statement must roll back the whole
+        # checkpoint, including the metadata and all three child tables.
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO documents(name, data, updated_at) "
                 "VALUES (?, ?, ?)",
-                kv_rows,
+                (_PROGRESS_DOC, json.dumps(doc, ensure_ascii=False), now),
             )
 
-        conn.commit()
-        logger.info(
-            "crawler_progress split: %d history snapshot(s), "
-            "%d category ID(s), %d keyword row(s); documents row now small",
-            len(history), len(id_rows), len(kv_rows),
-        )
+            # Use stable positions, preserving order even if a task restarts
+            # with a shorter history or edits an earlier snapshot.
+            conn.execute(
+                "DELETE FROM progress_history WHERE seq > ?", (len(history),)
+            )
+            conn.executemany(
+                "INSERT INTO progress_history(seq, data) VALUES (?, ?) "
+                "ON CONFLICT(seq) DO UPDATE SET data = excluded.data "
+                "WHERE data != excluded.data",
+                ((seq, json.dumps(entry, ensure_ascii=False))
+                 for seq, entry in enumerate(history, 1)),
+            )
+
+            # Diff the ID ledger in memory instead of rewriting every index
+            # entry. Old checkpoints may wrap a list as {"ids": [...]}.
+            added = {}
+            for category, ids in category_ids.items():
+                if isinstance(ids, dict):
+                    ids = ids.get("ids", [])
+                added[str(category)] = set(map(str, ids))
+            removed = []
+            existing_ids = conn.execute(
+                "SELECT category, photo_id FROM progress_category_ids"
+            )
+            for category, pid in existing_ids:
+                if pid in added.get(category, ()):
+                    added[category].remove(pid)
+                else:
+                    removed.append((category, pid))
+            conn.executemany(
+                "DELETE FROM progress_category_ids WHERE category = ? AND photo_id = ?",
+                removed,
+            )
+            conn.executemany(
+                "INSERT INTO progress_category_ids(category, photo_id) VALUES (?, ?)",
+                ((category, pid) for category, ids in added.items() for pid in ids),
+            )
+
+            for field, mapping in kv_fields.items():
+                existing = conn.execute(
+                    "SELECT key FROM progress_kv WHERE field = ?", (field,),
+                )
+                stale = {row[0] for row in existing}.difference(map(str, mapping))
+                conn.executemany(
+                    "DELETE FROM progress_kv WHERE field = ? AND key = ?",
+                    ((field, key) for key in stale),
+                )
+                conn.executemany(
+                    "INSERT INTO progress_kv(field, key, value) VALUES (?, ?, ?) "
+                    "ON CONFLICT(field, key) DO UPDATE SET value = excluded.value "
+                    "WHERE value != excluded.value",
+                    ((field, str(key), json.dumps(value, ensure_ascii=False))
+                     for key, value in mapping.items()),
+                )
 
     def _load_crawler_progress(self, default: Any) -> Any:
         """Reassemble the crawler_progress document from split storage."""
@@ -514,8 +534,7 @@ class SqliteStorageBackend(StorageBackend):
                 return doc
             # Unsplit legacy blob (below the compaction threshold): use as
             # is; it is rewritten in split form on the next save
-            if ("effectiveness_history" in doc
-                    or "category_downloaded_ids" in doc):
+            if any(k in doc for k in _PROGRESS_SPLIT_FIELDS):
                 return doc
 
             doc["effectiveness_history"] = [
@@ -667,16 +686,27 @@ class SqliteStorageBackend(StorageBackend):
                 logger.warning("Corrupt sqlite evaluation row: %s", filename)
         return evaluations
 
-    def save_evaluations(self, evaluations: Dict) -> None:
+    @staticmethod
+    def _upsert_evaluations(conn: sqlite3.Connection, records: Dict) -> None:
         now = datetime.now().isoformat()
-        with self._lock:
-            conn = self._get_conn()
-            conn.executemany(
-                "INSERT OR REPLACE INTO evaluations"
-                "(filename, data, updated_at) VALUES (?, ?, ?)",
-                [(fname, json.dumps(rec, ensure_ascii=False), now)
-                 for fname, rec in evaluations.items()],
-            )
+        conn.executemany(
+            "INSERT INTO evaluations(filename, data, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(filename) DO UPDATE SET "
+            "data = excluded.data, updated_at = excluded.updated_at",
+            ((fname, json.dumps(rec, ensure_ascii=False), now)
+             for fname, rec in records.items()),
+        )
+
+    def save_evaluation_batch(self, records: Dict) -> None:
+        """Persist one review batch in a single transaction."""
+        if not records:
+            return
+        with self._lock, self._get_conn() as conn:
+            self._upsert_evaluations(conn, records)
+
+    def save_evaluations(self, evaluations: Dict) -> None:
+        with self._lock, self._get_conn() as conn:
+            self._upsert_evaluations(conn, evaluations)
             # Drop rows removed from the in-memory map (e.g. deleted images)
             existing = {
                 r[0] for r in conn.execute(
@@ -689,18 +719,6 @@ class SqliteStorageBackend(StorageBackend):
                     "DELETE FROM evaluations WHERE filename = ?",
                     [(fname,) for fname in removed],
                 )
-            conn.commit()
-
-    def save_evaluation(self, filename: str, record: Dict) -> None:
-        with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                "INSERT OR REPLACE INTO evaluations"
-                "(filename, data, updated_at) VALUES (?, ?, ?)",
-                (filename, json.dumps(record, ensure_ascii=False),
-                 datetime.now().isoformat()),
-            )
-            conn.commit()
 
     def delete_evaluation(self, filename: str) -> None:
         with self._lock:

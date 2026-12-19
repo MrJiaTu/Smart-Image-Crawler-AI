@@ -56,6 +56,22 @@ def is_valid_evaluation(record: Dict) -> bool:
     return type(score) in (int, float) and 0 <= score <= 10
 
 
+def is_active_image(path: Path, output_dir: Path = None) -> bool:
+    """Only use visible, regular images inside the task directory, without symlinks."""
+    try:
+        if path.suffix.lower() not in _IMAGE_EXTENSIONS or not path.is_file():
+            return False
+        root = Path(output_dir or CONFIG.output_dir).absolute()
+        relative = path.absolute().relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            return False
+        if path.resolve() != root.resolve() / relative:
+            return False
+        return True
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+
+
 def is_pending_low_quality(
     record: Dict, min_score: float = None, output_dir: Path = None,
 ) -> bool:
@@ -67,13 +83,7 @@ def is_pending_low_quality(
         return False
     try:
         path = Path(record.get("file_path") or "")
-        if path.suffix.lower() not in _IMAGE_EXTENSIONS or not path.is_file():
-            return False
-        root = Path(output_dir or CONFIG.output_dir).absolute()
-        relative = path.absolute().relative_to(root)
-        if any(part.startswith(".") for part in relative.parts):
-            return False
-        if path.resolve() != root.resolve() / relative:
+        if not is_active_image(path, output_dir):
             return False
         stat = path.stat()
         return (stat.st_size == record.get("file_size", stat.st_size)
@@ -183,6 +193,18 @@ class ImageQualityEvaluator:
     def save_evaluations(self):
         """Persist the in-memory evaluation map via the storage backend."""
         get_storage().save_evaluations(self.evaluations)
+
+    def record_results(self, changed: Dict):
+        """Only the controller commits results. JSON retains snapshot semantics."""
+        if not changed:
+            return
+        storage = get_storage()
+        if storage.backend_name == "sqlite":
+            storage.save_evaluation_batch(changed)
+            self.evaluations.update(changed)
+        else:
+            self.evaluations.update(changed)
+            self.save_evaluations()
 
     def save_deleted_images(self):
         """Persist the deleted-image list via the storage backend."""
@@ -327,9 +349,7 @@ class ImageQualityEvaluator:
                             path = pending.pop(future)
                             results[path.name] = future.result()
 
-        if results:
-            self.evaluations.update(results)
-            self.save_evaluations()
+        self.record_results(results)
         return results
 
     def _evaluate_single_image(
@@ -455,6 +475,7 @@ class ImageQualityEvaluator:
     ) -> Tuple[int, List[str]]:
         """Retain scores independently of quarantine, deletion and human decisions."""
         removed = 0
+        changed = {}
         errors = []
         for filename, data in self.evaluations.items():
             if decisions is not None and filename not in decisions:
@@ -468,6 +489,7 @@ class ImageQualityEvaluator:
             try:
                 if decisions is not None and not decisions[filename]:
                     data["disposition"] = "kept"
+                    changed[filename] = data
                     continue
                 if delete:
                     path.unlink()
@@ -475,12 +497,12 @@ class ImageQualityEvaluator:
                 else:
                     data["quarantine_path"] = str(self._quarantine(path))
                     data["disposition"] = "quarantined"
+                changed[filename] = data
                 removed += 1
             except (OSError, ValueError) as exc:
                 errors.append(f"Could not process {filename}: {exc}")
 
-        if removed or decisions:
-            self.save_evaluations()
+        self.record_results(changed)
         return removed, errors
 
     def mark_for_deletion(self, image_path: str, reason: str = ""):

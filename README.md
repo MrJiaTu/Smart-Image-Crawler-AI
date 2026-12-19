@@ -32,13 +32,13 @@ An AI-powered image crawler that reads a requirement document, expands search ke
 | 参考图驱动 | 把样张放进 `docs/` 即可：视觉模型分析主体/场景/风格/色调，转成搜索关键词与需求描述 |
 | 需求理解人工确认 | 解析后生成"需求理解报告"并暂停等待你审核，可改写需求、直接编辑 JSON 结果、或修改审核标准 |
 | 关键词扩展与调度 | LLM 按分类缺口扩展英文关键词；自适应策略（探索 / 扩展 / 深挖）+ 关键词好坏记账（知识库） |
-| 多平台并发下载 | Unsplash（支持多 key 轮转）、Pexels；请求间隔、并发数、每小时配额、图片尺寸均可配 |
+| 多平台并发下载 | 同时启用 Unsplash 和 Pexels 时，优先向有配额且可立即搜索的平台分配关键词。遇到限流时每页最多请求 3 次 |
 | 全局去重 | 已下载 photo ID 账本跨分类/跨关键词/跨重启共享，磁盘计数与账本双轨校准，杜绝重复下载 |
 | 质量审核 | 按 `SAMPLE_RATIO` 分层随机抽样。视觉模型打分（0–10），低分图默认隔离，审核失败的图片留在原处 |
 | 反馈闭环 | 隔离或删除图片后仍保留有效评分，供后续关键词优化使用。审核失败的记录不参与统计 |
 | 断点续爬 | 进度、关键词、分类计数、审核标准、已下载 ID 全部持久化；重启自动恢复并按磁盘真实文件数校准 |
 | 运行中人工指挥 | 常驻 Web 控制台，用自然语言下指令（改标准、加/删关键词、暂停某类、全部审核、停止等） |
-| 双存储后端 | JSON 文件（可读）或 SQLite（单文件 + WAL + 索引表，推荐长任务）；JSON → SQLite 自动幂等迁移 |
+| 双存储后端 | JSON 每次保存完整审核快照。SQLite 只写入本批新增或变更的审核记录，推荐用于长任务。支持 JSON → SQLite 单向自动迁移 |
 
 ### 工作流程
 
@@ -58,6 +58,8 @@ docs/ 需求文档(.txt/.md/.doc/.docx + 参考图)
         ▼
    OUTPUT_DIR/final_report.txt + log/pic_agent_YYYYMMDD.log
 ```
+
+步骤 2 和 3 可以同时进行。视觉模型抽检上一批图片时，程序可以下载下一批。抽检队列满时，下载端会等到有空位再继续。每轮先完成所有抽检，再用本轮评分优化关键词。
 
 ### 快速开始
 
@@ -126,6 +128,7 @@ python main.py [options]
 | `IMAGES_PER_CATEGORY` | 每个分类目标数 | `150` |
 | `IMAGES_PER_KEYWORD` | 每个关键词每批最多下载的张数，同时受分类剩余缺口限制 | `50` |
 | `SAMPLE_RATIO` | 质量评估抽样比例（`0.1` = 10%） | `0.1` |
+| `REVIEW_QUEUE_CAPACITY` | 待审核和审核中的样本总数上限。并发审核数还受 `EVAL_MAX_CONCURRENT` 限制。设容量为 `1` 时下载与抽检串行执行 | `32` |
 | `MIN_QUALITY_SCORE` | 保留分数线（0–10） | `6.0` |
 | `ENABLE_QUARANTINE` | 将有效评分低于分数线的图片移至 `.quarantine/` | `true` |
 | `AUTO_DELETE` | 开启后永久删除低分图，优先于隔离 | `false` |
@@ -173,7 +176,7 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
 
 ### 断点续爬与需求变更
 
-- **续爬**：进度、关键词、分类计数、审核标准、已下载 ID 随每轮保存；`Ctrl+C` 中断也会落盘，重启自动恢复，并按磁盘真实文件数重新校准计数（防止账本虚高导致误判"已达标"）。
+- **续爬**时，程序按磁盘实际文件数校准进度。每轮结束和 `Ctrl+C` 中断时都会保存进度。停止任务时保存尚未开始审核的样本，继续同一任务时恢复抽检。
 - **需求变更检测**。程序在解析成功后保存本次输入的内容指纹。运行中修改文档，后续进度保存仍沿用原指纹。重启时检测到变更会重新解析并保留已下载 ID。分类按完整名称匹配目录，避免把“猫”并入“熊猫”。
 - **幽灵分类自动清理**：若某分类既无磁盘图片、又无自身关键词、却仍持有下载账本（历史上从残留目录吸收而来的分类），续爬时会被自动下架，避免它永远占着最高下载优先级、白烧平台配额；其 ID 账本仍保留。可用 `python tool/prune_ghost_categories.py scan` 检查。
 
@@ -189,7 +192,7 @@ knowledge_base/                  json 后端下的知识库/记忆库镜像（�
 | `id_collector.py` / `progress_manager.py` | 已下载 ID 扫描与账本、进度持久化与查询（分类目标、缺口、优先级排序） |
 | `storage.py` | 存储后端抽象（json / sqlite），大字段自动拆表 |
 | `base_downloader.py` / `platform_downloaders.py` / `unsplash_downloader.py` / `pexels_downloader.py` | 下载基类（限速、配额、并发）与各平台实现 |
-| `image_evaluator.py` / `review_orchestrator.py` / `web_reviewer.py` | 质量评估、审核编排、网页人工复核 |
+| `image_evaluator.py` / `review_pipeline.py` / `review_orchestrator.py` / `web_reviewer.py` | 质量评估、并行抽检队列、审核编排、网页人工复核 |
 | `knowledge_base.py` / `feedback_loop.py` | 知识库与记忆库、关键词效果分析与策略反馈 |
 | `reference_pool.py` | 人工批准的参考图池，作为评分锚点 |
 | `live_channel.py` / `live_console.py` / `live_directive.py` | 指令收件箱、常驻 Web 控制台、自然语言指令 → 结构化动作 |
@@ -241,13 +244,13 @@ python merge_pexels_progress.py --dry-run     # 合并历史 Pexels 进度文件
 | Reference-image mode | Drop sample images into `DOCS_DIR`: a vision model describes subject / scene / style / tone and derives keywords from them |
 | Human confirmation step | After parsing, an understanding report is written and the run pauses until you accept or edit it |
 | Keyword expansion & scheduling | LLM generates keywords per category, largest gap first; adaptive explore / expand / deepen strategies with per-keyword scorekeeping |
-| Multi-platform download | Unsplash (multiple keys rotated automatically) and Pexels; request interval, concurrency, hourly quota and image size all configurable |
+| Multi-platform download | With both Unsplash and Pexels enabled, the crawler favours platforms ready to search and makes at most three attempts per rate-limited page |
 | Global de-duplication | Downloaded photo IDs are shared across categories, keywords and restarts; counts are recalibrated against the files actually on disk |
 | Quality review | A vision model scores a stratified sample per keyword (`SAMPLE_RATIO`) from 0 to 10. Low scores trigger quarantine by default. Failed reviews leave files in place |
 | Feedback loop | Keyword statistics retain valid scores after quarantine or deletion and exclude failed reviews |
 | Resume support | Iteration, keywords, category counts, review criteria and the ID ledger are persisted; `Ctrl+C` is safe |
 | Live steering | A resident web console accepts natural-language directives while downloads are running |
-| Two storage backends | Plain JSON files, or a single SQLite file (WAL + indexed tables, recommended for long runs); JSON -> SQLite migrates automatically and one-way |
+| Two storage backends | JSON saves a full review snapshot. SQLite writes only new or changed reviews from each batch and suits long runs. Automatic migration from JSON to SQLite is one-way |
 
 ### Pipeline
 
@@ -267,6 +270,8 @@ docs/ requirement document (.txt/.md/.doc/.docx + reference images)
         ▼
    OUTPUT_DIR/final_report.txt + log/pic_agent_YYYYMMDD.log
 ```
+
+Steps 2 and 3 can overlap. While the vision model reviews one sample, the crawler can download the next batch. When the queue fills up, downloads wait until a slot opens. Each iteration finishes all sampled reviews before using the scores to improve keywords.
 
 ### Quick start
 
@@ -319,6 +324,8 @@ Every option is commented in English inside [config_example.env](config_example.
 | `IMAGES_PER_CATEGORY` | per-category target | `150` |
 | `IMAGES_PER_KEYWORD` | maximum downloads per keyword per batch, limited by the category gap | `50` |
 | `SAMPLE_RATIO` | share of images sent to the vision reviewer (`0.1` = 10%) | `0.1` |
+| `REVIEW_QUEUE_CAPACITY` | total limit for sampled images waiting or under review. Set to `1` to run downloads and reviews sequentially | `32` |
+| `EVAL_MAX_CONCURRENT` | maximum images the model can review simultaneously, subject to the queue capacity for sampled reviews | `4` |
 | `MIN_QUALITY_SCORE` | keep threshold, 0-10 | `6.0` |
 | `ENABLE_QUARANTINE` | move images with valid scores below the threshold to `.quarantine/` | `true` |
 | `AUTO_DELETE` | permanently delete low-scoring images, overriding quarantine | `false` |
@@ -358,7 +365,7 @@ Dot-prefixed folders are never scanned as categories, and the database file is e
 
 ### Resume & requirement changes
 
-- **Resume**: state is saved every iteration and on `Ctrl+C`; on restart the counts are recalibrated from the files actually on disk, so an inflated ledger can never fake a "target met" result.
+- **Resuming a task** restores samples still waiting for review at the time of stopping. The crawler saves progress each iteration and on `Ctrl+C`, then recalculates counts from files on disk when it restarts.
 - **Requirement changes**. A successful parse records a fingerprint of the input contents. Later progress saves preserve it, so edits made during a run trigger a fresh parse on restart. The crawler retains downloaded IDs and matches category folders by full name.
 - **Ghost categories**: a category with no images on disk, no keywords of its own, but a non-empty ledger (absorbed from a leftover folder of an earlier task) is dropped on resume instead of stealing the highest download priority forever; its ID ledger survives. Inspect with `python tool/prune_ghost_categories.py scan`.
 
